@@ -1,8 +1,8 @@
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { createChromeMock } from './helpers/chrome-mock.js';
+import { createChromeMock, flush, EXTENSION_ID, EXTENSION_ORIGIN } from './helpers/chrome-mock.js';
 
 // export-import.js is a classic script that attaches its API to `window`
 // (loaded by options.html). Evaluate it with a stub window and our chrome mock.
@@ -11,14 +11,20 @@ const SOURCE = readFileSync(
     'utf8'
 );
 
-function loadExportImport(chrome) {
+// Since issue #3 import and reset write through the background (replaceSettings, on
+// its queue). The tests run the real worker command, so they test the real writes;
+// the options page's messages reach it as the options page's.
+const OPTIONS = { id: EXTENSION_ID, url: `${EXTENSION_ORIGIN}options.html` };
+function loadExportImport(harness) {
     const window = {};
+    const chrome = { ...harness.chrome, runtime: { ...harness.chrome.runtime, sendMessage: (request) => harness.sendMessage(request, OPTIONS) } };
     new Function('window', 'chrome', SOURCE)(window, chrome);
     return window.TabLimiterExportImport;
 }
 
 let harness;
 let api;
+let instance = 0;
 
 // Storage after a reset or a replacing import: exactly `expected`, plus a new session
 // tag for custom group limits (no limit from before can apply again, plan R6)
@@ -28,9 +34,17 @@ function assertReplacedWith(expected) {
     assert.match(tag, /^[A-Za-z0-9-]{8,64}$/, 'a new session tag');
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+    mock.method(console, 'error', () => {});
     harness = createChromeMock();
-    api = loadExportImport(harness.chrome);
+    await harness.startWorker(() => import(new URL(`../extension/background.js?export-import=${++instance}`, import.meta.url)));
+    await flush();
+    api = loadExportImport(harness);
+});
+
+afterEach(() => {
+    harness.resetListeners();
+    mock.restoreAll();
 });
 
 const validFile = (settings = {}) => ({
@@ -282,6 +296,33 @@ describe('importSettings', () => {
         assertReplacedWith({ defaultTabLimit: 12 });
         assert.equal(result.privacyNotice.skippedWindowLimits, 1);
         assert.equal(result.privacyNotice.skippedGroupLimits, 1);
+    });
+
+    it('a file holding only skipped window and group limits replaces everything, as before (Codex)', async () => {
+        await harness.chrome.storage.local.set({ defaultTabLimit: 3, tabLimit_1: 5 });
+        const file = { version: '1.0.0', settings: { windowLimits: { window_1: 5 }, groupLimits: {} } };
+        assert.equal(api.validateImportData(file).valid, true);
+
+        await api.importSettings(file);
+
+        assertReplacedWith({});
+    });
+
+    it('replaceExisting: false merges, like mergeLimits: true (Codex)', async () => {
+        await harness.chrome.storage.local.set({ defaultTabLimit: 3, tabLimit_1: 5 });
+
+        await api.importSettings(validFile({ defaultTabLimit: 12 }), { replaceExisting: false });
+
+        assert.deepEqual(harness.chrome.storage.local._dump(), { defaultTabLimit: 12, tabLimit_1: 5 });
+    });
+
+    it('says so when the extension cannot be reached, and writes nothing', async () => {
+        await harness.chrome.storage.local.set({ defaultTabLimit: 3 });
+        harness.resetListeners(); // no worker to answer
+
+        await assert.rejects(api.importSettings(validFile()), /Could not reach the extension/);
+        await assert.rejects(api.resetAllSettings(), /Failed to reset/);
+        assert.deepEqual(harness.chrome.storage.local._dump(), { defaultTabLimit: 3 });
     });
 
     it('rejects invalid data without touching storage', async () => {

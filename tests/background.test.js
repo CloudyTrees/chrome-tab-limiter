@@ -15,12 +15,15 @@ async function startServiceWorker(harness, { settle = true } = {}) {
 }
 
 const POPUP = { id: EXTENSION_ID, url: `${EXTENSION_ORIGIN}popup.html` };
+const OPTIONS = { id: EXTENSION_ID, url: `${EXTENSION_ORIGIN}options.html` };
 
-// The options page's settings functions (a classic script; see export-import.test.js)
+// The options page's settings functions (a classic script; see export-import.test.js).
+// Its messages reach the background as the options page's.
 const EXPORT_IMPORT = readFileSync(new URL('../extension/utils/export-import.js', import.meta.url), 'utf8');
 function optionsPage() {
     const window = {};
-    new Function('window', 'chrome', EXPORT_IMPORT)(window, harness.chrome);
+    const chrome = { ...harness.chrome, runtime: { ...harness.chrome.runtime, sendMessage: (request) => harness.sendMessage(request, OPTIONS) } };
+    new Function('window', 'chrome', EXPORT_IMPORT)(window, chrome);
     return window.TabLimiterExportImport;
 }
 const resetSettings = async () => {
@@ -2475,15 +2478,22 @@ describe('test 9a: recovery from a decision made under a stale limit (Codex)', (
 });
 
 describe('test 9a: cleanup never removes a limit saved under a newer tag (Codex)', () => {
-    it('a reset while cleanup is in flight, then a save under the new tag', async () => {
+    // Since issue #3 a reset runs on the background queue, so it can no longer land in the
+    // middle of the cleanup: it waits for it, then runs
+    it('a reset sent while cleanup is in flight waits for it; a save under the new tag then survives', async () => {
         await setupGroupWindow({ size: 3 });
         await harness.chrome.storage.local.set({ groupOverride_old1_5: 4 }); // after the first start's cleanup
         const cleanup = harness.pause(harness.chrome.storage.local, 'remove', { when: (keys) => [].concat(keys).includes('groupOverride_old1_5') });
         const restarting = workerRestart(); // cleanup at the worker start: read done, removal held
         await cleanup.reached;
-        await resetSettings();
+        const tagBefore = sessionTag();
+        const resetting = resetSettings();
+        await flush();
+        assert.equal(sessionTag(), tagBefore, 'the reset waits behind the cleanup');
         cleanup.resume();
         await restarting;
+        await resetting;
+        assert.notEqual(sessionTag(), tagBefore, 'then it runs');
 
         await saveGroupLimit(1, 7, 2);
         await workerRestart(); // and once more, reading after the reset
@@ -2657,37 +2667,44 @@ describe('test 8b (R6): a reset or import never brings an old limit back', () =>
         }
     }
 
-    it('a save that read the tag before a reset and writes after it does not apply', async () => {
+    // Since issue #3 a reset runs on the background queue: it can no longer come between
+    // a save's read of the tag and its write. It waits, then removes what the save wrote.
+    it('a reset sent while a save is being written waits for it, then removes it', async () => {
         await setupGroupWindow({ size: 3 });
         const write = harness.pause(harness.chrome.storage.local, 'set', { when: (items) => 'groupOverride_0_7' in items });
         const reply = cmd({ action: 'setGroupLimit', windowId: 1, groupId: 7, limit: 2 });
         await write.reached;
-        await resetSettings();
+        const resetting = resetSettings();
+        await flush();
+        assert.equal(sessionTag(), undefined, 'the reset waits behind the save');
         write.resume();
         assert.deepEqual(await reply, { success: true });
-        await flush();
+        await resetting;
 
-        assert.equal(harness.chrome.storage.local._dump().groupOverride_0_7, 2, 'written under the old tag');
-        assert.equal(await getOp(1), null, 'and never applied');
+        assert.equal(harness.chrome.storage.local._dump().groupOverride_0_7, undefined, 'the reset removed it');
+        assert.equal(await getOp(1), null, 'and it never applied');
     });
 
     it('legacy adoption interleaved with a reset never applies the old limit', async () => {
-        for (const when of ['before the read', 'between the read and the write', 'after the write']) {
+        for (const when of ['sent as the worker starts', 'between the read and the write', 'after the write']) {
             const trace = loadTrace('s1');
             const recorded = setupOf(trace);
             harness = createChromeMock({ tabs: initialTabs(trace) });
             await harness.chrome.storage.local.set({ defaultTabLimit: 10, [`groupLimit_${recorded.A.windowId}_${recorded.groupId}`]: 2 });
 
-            if (when === 'before the read') {
+            // Since issue #3 a reset is a message to the background, queued behind the
+            // worker's start-up (and its adoption): Chrome starts the worker to deliver it.
+            if (when === 'sent as the worker starts') {
+                await startServiceWorker(harness, { settle: false });
                 await resetSettings();
-                await startServiceWorker(harness);
             } else if (when === 'between the read and the write') {
                 const write = harness.pause(harness.chrome.storage.local, 'set', { when: (items) => `groupOverride_0_${recorded.groupId}` in items });
                 const starting = startServiceWorker(harness);
                 await write.reached;
-                await resetSettings();
+                const resetting = resetSettings();
                 write.resume();
                 await starting;
+                await resetting;
             } else {
                 await startServiceWorker(harness);
                 await resetSettings();
@@ -3097,5 +3114,203 @@ describe("a move never opens the popup in a window that holds only the moving ta
         harness.calls.popupWindows.length = 0;
         await replay(harness, steps, { flushBetween: 5 });
         assert.ok(harness.calls.popupWindows.includes(setup.B.windowId));
+    });
+});
+
+// ------------------------------------------------ issue #3: raising a limit
+
+describe('issue #3: raising a limit from the decision view', () => {
+    const raise = (limit, extra = {}) => cmd({ action: 'raiseLimit', windowId: 1, scope: 'window', limit, ...extra });
+    const raiseGroup = (groupId, limit) => cmd({ action: 'raiseLimit', windowId: 1, scope: 'group', groupId, limit });
+    const stored = () => harness.chrome.storage.local._dump();
+
+    it('raising the window limit to the tab count resolves the operation and keeps every tab, pending ones included', async () => {
+        // Window 1: 3 tabs, its own limit 3. The default stays 10: ungrouped tabs use the
+        // default, and with a default of 3 they would be over too
+        await setup({ limit: 10, local: { tabLimit_1: 3 } });
+        await openMany(2);
+        assert.equal((await getOp()).pendingCount, 2);
+        assert.deepEqual((await getOp()).constraints.map((c) => c.id), ['window']);
+        assert.equal(harness.calls.badge, '2');
+
+        assert.deepEqual(await raise(5), { success: true, limit: 5 });
+        await flush();
+
+        assert.equal(await getOp(), null);
+        assert.equal(harness.calls.badge, '');
+        assert.equal(harness.tabIds(1).length, 5, 'nothing closed');
+        assert.deepEqual((await savedState()).windows[1].pending, [], 'the pending tabs are ordinary now');
+        assert.equal(stored().tabLimit_1, 5);
+    });
+
+    describe('the window and a group both over', () => {
+        // Window limit 5 with five tabs, two of them in group 7 (limit 2); a third tab in the group
+        async function bothOver() {
+            await setup({
+                limit: 5,
+                tabs: [
+                    { id: 1, windowId: 1, groupId: 7, url: 'https://g1.example/' },
+                    { id: 2, windowId: 1, groupId: 7, url: 'https://g2.example/' },
+                    { id: 3, windowId: 1, url: 'https://a.example/' },
+                    { id: 4, windowId: 1, url: 'https://b.example/' },
+                    { id: 5, windowId: 1, url: 'https://c.example/' },
+                    { id: 10, windowId: 2, url: 'https://other.example/' }
+                ],
+                local: groupLimit(7, 2)
+            });
+            harness.groups.push({ id: 7, windowId: 1, title: 'Work', color: 'blue' });
+            await open(1, { groupId: 7 });
+            const op = await getOp();
+            assert.deepEqual(op.constraints.map((c) => c.id).sort(), ['group:7', 'window']);
+            return op;
+        }
+
+        it('raising the group leaves only the window over, at a newer revision; raising the window then resolves it', async () => {
+            const before = await bothOver();
+
+            assert.deepEqual(await raiseGroup(7, 3), { success: true, limit: 3 });
+            await flush();
+            const after = await getOp();
+            assert.deepEqual(after.constraints.map((c) => c.id), ['window']);
+            assert.equal(after.opId, before.opId);
+            assert.ok(after.revision > before.revision, 'a selection made on the old view is stale');
+            assert.equal(stored().groupOverride_0_7, 3);
+
+            assert.deepEqual(await raise(6), { success: true, limit: 6 });
+            await flush();
+            assert.equal(await getOp(), null);
+            assert.equal(harness.tabIds(1).length, 6, 'all six tabs stay');
+        });
+    });
+
+    it('raising the ungrouped limit (-1) resolves an ungrouped constraint', async () => {
+        await setup({ limit: 10, local: { groupLimit_1_ungrouped: 3 } });
+        await open();
+        assert.deepEqual((await getOp()).constraints.map((c) => c.id), ['group:-1']);
+
+        assert.deepEqual(await raiseGroup(-1, 4), { success: true, limit: 4 });
+        await flush();
+
+        assert.equal(await getOp(), null);
+        assert.equal(stored().groupLimit_1_ungrouped, 4);
+    });
+
+    it('in startup mode it resolves that window only, and startup mode goes on', async () => {
+        await setup({
+            enforce: false,
+            limit: 10,
+            local: { tabLimit_1: 3, tabLimit_3: 3 },
+            tabs: [...restoredOverLimit(), ...[20, 21, 22, 23].map((id) => ({ id, windowId: 3, url: `https://w3-${id}.example/` }))]
+        });
+        assert.equal((await getOp(1)).kind, 'startup');
+        assert.equal((await getOp(3)).kind, 'startup');
+
+        assert.deepEqual(await raise(5), { success: true, limit: 5 });
+        await flush();
+
+        assert.equal(await getOp(1), null);
+        assert.equal((await getState()).startupMode, true, 'a raise is a setting, not a decision');
+        assert.equal((await getOp(3)).kind, 'startup', "another window's startup operation remains");
+    });
+
+    it('while the startup gate is on, a group raise starts the new session first and saves under its tag', async () => {
+        await setupGroupWindow({ size: 3, limit: 3 });
+        failRotation();
+        harness.fire('runtimeOnStartup');
+        await flush();
+        assert.equal((await raiseGroup(7, 5)).success, false, 'not while the rotation keeps failing');
+
+        harness.failures.storage.local = null;
+        assert.deepEqual(await raiseGroup(7, 5), { success: true, limit: 5 });
+        await flush();
+        const tag = sessionTag();
+        assert.notEqual(tag, undefined);
+        assert.notEqual(tag, '0');
+        assert.equal(stored()[`groupOverride_${tag}_7`], 5);
+    });
+
+    describe('it only ever raises: ordered against every other write of a limit (Codex)', () => {
+        beforeEach(() => setup({ limit: 5 }));
+
+        it('refuses a value at or below the current limit and writes nothing', async () => {
+            assert.deepEqual(await raise(5), { success: false, error: 'The limit is already 5' });
+            assert.deepEqual(await raise(3), { success: false, error: 'The limit is already 5' });
+            assert.equal(stored().tabLimit_1, undefined);
+        });
+
+        it('a default of 8 saved just before a raise to 7 from a stale view: the raise is refused, no override is written', async () => {
+            const [saved, raised] = await Promise.all([cmd({ action: 'setDefaultLimit', limit: 8 }), raise(7)]);
+            assert.deepEqual(saved, { success: true });
+            assert.deepEqual(raised, { success: false, error: 'The limit is already 8' });
+            assert.equal(stored().defaultTabLimit, 8);
+            assert.equal(stored().tabLimit_1, undefined);
+        });
+
+        it('a window limit of 8 saved just before a raise to 7: refused, and 8 stays', async () => {
+            const [, raised] = await Promise.all([cmd({ action: 'setWindowLimit', windowId: 1, limit: 8 }), raise(7)]);
+            assert.deepEqual(raised, { success: false, error: 'The limit is already 8' });
+            assert.equal(stored().tabLimit_1, 8);
+        });
+
+        it('a raise to 7, then a save of 6 from the settings view: the later explicit save wins', async () => {
+            const [raised, saved] = await Promise.all([raise(7), cmd({ action: 'setWindowLimit', windowId: 1, limit: 6 })]);
+            assert.deepEqual(raised, { success: true, limit: 7 });
+            assert.deepEqual(saved, { success: true });
+            assert.equal(stored().tabLimit_1, 6);
+        });
+
+        it('a group override of 8, then a group raise to 7 from a stale view: refused, and 8 stays', async () => {
+            harness.groups.push({ id: 7, windowId: 1, title: 'Work', color: 'blue' });
+            const [, raised] = await Promise.all([cmd({ action: 'setGroupLimit', windowId: 1, groupId: 7, limit: 8 }), raiseGroup(7, 7)]);
+            assert.deepEqual(raised, { success: false, error: 'The limit is already 8' });
+            assert.equal(stored().groupOverride_0_7, 8);
+        });
+
+        for (const [how, run] of [
+            ['reset', () => optionsPage().resetAllSettings()],
+            ['import', () => optionsPage().importSettings({ version: '1.0.0', settings: { defaultTabLimit: 10, windowLimits: {}, groupLimits: {} } })]
+        ]) {
+            it(`a ${how} queued ahead of a raise to 7: the default of 10 applies, the raise is refused, no override exists`, async () => {
+                const [, raised] = await Promise.all([run(), raise(7)]);
+                assert.deepEqual(raised, { success: false, error: 'The limit is already 10' });
+                assert.equal(stored().defaultTabLimit, 10);
+                assert.equal(stored().tabLimit_1, undefined);
+            });
+
+            it(`a ${how} queued after a raise to 7 removes the override; the default of 10 applies`, async () => {
+                const [raised] = await Promise.all([raise(7), run()]);
+                assert.deepEqual(raised, { success: true, limit: 7 });
+                assert.equal(stored().tabLimit_1, undefined);
+                assert.equal(stored().defaultTabLimit, 10);
+            });
+        }
+    });
+
+    it('the settings view saves a window limit and the default through the queue, and can still lower them', async () => {
+        await setup({ limit: 5 });
+        assert.deepEqual(await cmd({ action: 'setWindowLimit', windowId: 1, limit: 2 }), { success: true });
+        assert.deepEqual(await cmd({ action: 'setDefaultLimit', limit: 4 }), { success: true });
+        await flush();
+        assert.equal(stored().tabLimit_1, 2);
+        assert.equal(stored().defaultTabLimit, 4);
+        assert.ok(await getOp(), 'lowering opens an operation');
+        assert.equal(harness.tabIds(1).length, 3, 'and closes nothing');
+    });
+});
+
+describe('issue #3: a raise resolves only the limit it raises', () => {
+    it('with a default of 3, five ungrouped tabs are over the window and the ungrouped limit: raising the window leaves the other', async () => {
+        await setup(); // default 3: the window and its ungrouped tabs
+        await openMany(2);
+        assert.deepEqual((await getOp()).constraints.map((c) => c.id).sort(), ['group:-1', 'window']);
+
+        await cmd({ action: 'raiseLimit', windowId: 1, scope: 'window', limit: 5 });
+        await flush();
+        assert.deepEqual((await getOp()).constraints.map((c) => c.id), ['group:-1'], 'still over: the ungrouped tabs');
+
+        await cmd({ action: 'raiseLimit', windowId: 1, scope: 'group', groupId: -1, limit: 5 });
+        await flush();
+        assert.equal(await getOp(), null);
+        assert.equal(harness.tabIds(1).length, 5);
     });
 });

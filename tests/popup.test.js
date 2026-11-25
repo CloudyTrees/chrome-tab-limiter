@@ -26,11 +26,20 @@ function createElement(id) {
             node.attributes[name] = value;
         },
         appendChild(child) {
+            child.parentNode = node;
             node.children.push(child);
             return child;
         },
         replaceChildren(...nodes) {
+            node.children.forEach((child) => (child.parentNode = null));
+            nodes.forEach((child) => (child.parentNode = node));
             node.children = nodes;
+        },
+        remove() {
+            if (node.parentNode) {
+                node.parentNode.children = node.parentNode.children.filter((child) => child !== node);
+                node.parentNode = null;
+            }
         },
         addEventListener: (type, fn) => {
             (listeners[type] ||= []).push(fn);
@@ -148,16 +157,26 @@ describe('popup error handling (B-06)', () => {
     });
 
     it('reports a failed save instead of throwing', async () => {
+        // The background saves it (issue #3: every write of a limit is queued there)
+        const { getElement } = await openPopup(harness.chrome, {
+            onMessage: (request) =>
+                request.action === 'setWindowLimit' ? { success: false, error: 'The limit could not be saved; please try again' } : { success: false }
+        });
+
+        getElement('tabLimitInput').value = '7';
+        await getElement('saveButton')._fire('click');
+
+        assert.equal(getElement('statusMessage').textContent, 'The limit could not be saved; please try again');
+        assert.equal(getElement('saveButton').disabled, false, 'button is re-enabled');
+    });
+
+    it('reports a failed save with its own message when the background gives none', async () => {
         const { getElement } = await openPopup(harness.chrome);
-        harness.chrome.storage.local.set = async () => {
-            throw new Error('quota');
-        };
 
         getElement('tabLimitInput').value = '7';
         await getElement('saveButton')._fire('click');
 
         assert.equal(getElement('statusMessage').textContent, 'Error saving tab limit');
-        assert.equal(getElement('saveButton').disabled, false, 'button is re-enabled');
     });
 });
 
@@ -175,13 +194,21 @@ describe('popup limit input (B-09)', () => {
         assert.deepEqual(harness.chrome.storage.local._dump(), before, 'nothing may be stored');
     });
 
-    it('saves a plain integer', async () => {
-        const { getElement } = await openPopup(harness.chrome);
+    it('saves a plain integer, through the background (issue #3)', async () => {
+        const popup = await openPopup(harness.chrome, { onMessage: () => ({ success: true }) });
 
-        getElement('tabLimitInput').value = '12';
-        await getElement('saveButton')._fire('click');
+        popup.getElement('tabLimitInput').value = '12';
+        await popup.getElement('saveButton')._fire('click');
+        popup.getElement('defaultLimitInput').value = '20';
+        await popup.getElement('saveDefaultButton')._fire('click');
 
-        assert.equal(harness.chrome.storage.local._dump().tabLimit_1, 12);
+        const saves = popup.sent.filter((r) => r.action === 'setWindowLimit' || r.action === 'setDefaultLimit');
+        assert.deepEqual(saves, [
+            { action: 'setWindowLimit', windowId: 1, limit: 12 },
+            { action: 'setDefaultLimit', limit: 20 }
+        ]);
+        assert.deepEqual(harness.chrome.storage.local._dump(), {}, 'the popup itself writes nothing');
+        assert.equal(popup.getElement('currentLimit').textContent, 12);
     });
 });
 
@@ -292,7 +319,7 @@ describe('decision view (plan §6)', () => {
 
         assert.equal(getElement('decisionView').hidden, false);
         assert.equal(getElement('settingsView').hidden, true);
-        assert.equal(getElement('constraintList').children[0].textContent, 'Window: 1 over (limit 3)');
+        assert.equal(findAll(getElement('constraintList'), (n) => n.className === 'constraint-text')[0].textContent, 'Window: 1 over (limit 3)');
         const titles = findAll(getElement('tabChoiceList'), (n) => n.className === 'tab-choice-title').map((n) => n.textContent);
         assert.deepEqual(titles, ['Alpha', 'Beta', 'Gamma', '<b>New</b> tab'], 'titles are text, never markup');
         assert.equal(getElement('tabChoiceList').innerHTML, '', 'no innerHTML for page titles');
@@ -593,5 +620,386 @@ describe('group rows never put stored values into markup', () => {
         const html = await renderWithStoredLimits({ groupOverride_0_7: 4 });
         assert.equal(html.includes('<b>'), false);
         assert.ok(html.includes('&lt;b&gt;'));
+    });
+});
+
+// ------------------------------------------------- issue #3: raising a limit
+
+describe('raising a limit from the decision view (issue #3)', () => {
+    const windowOver = { id: 'window', scope: 'window', count: 6, limit: 5, capacity: 5, excess: 1 };
+    const groupOver = { id: 'group:7', scope: 'group', groupId: 7, title: 'Work', count: 3, limit: 2, capacity: 2, excess: 1 };
+    const ungroupedOver = { id: 'group:-1', scope: 'group', groupId: -1, title: 'Ungrouped tabs', count: 4, limit: 3, capacity: 3, excess: 1 };
+    const op = (constraints, extra = {}) => ({
+        opId: 'op-1',
+        revision: 4,
+        kind: 'normal',
+        phase: 'open',
+        rejectedCount: 0,
+        constraints,
+        tabs: [{ id: 1, title: 'A', groupId: -1, status: 'ordinary', reduces: ['window'] }],
+        canKeep: false,
+        pendingCount: 0,
+        canClosePending: false,
+        ...extra
+    });
+    const state = (operation) => ({ success: true, startupMode: false, startupOperations: 0, operation });
+    const FAILED = { success: false, error: 'Error loading tab limits' };
+    const deferred = () => {
+        let resolve;
+        const promise = new Promise((r) => (resolve = r));
+        return { promise, resolve };
+    };
+
+    // A scripted background: getState answers from `states` in order (the last repeats).
+    // An entry is a response, or a function called with the request (it may push, or
+    // return a promise). raiseLimit answers with `raise(request)`.
+    async function open({ states, raise = () => ({ success: true }) }) {
+        let calls = 0;
+        const popup = await openPopup(harness.chrome, {
+            onMessage: (request) => {
+                if (request.action === 'getState') {
+                    const entry = states[Math.min(calls++, states.length - 1)];
+                    return typeof entry === 'function' ? entry(request) : entry;
+                }
+                if (request.action === 'raiseLimit') return raise(request);
+                return { success: true };
+            }
+        });
+        popup.gets = () => calls;
+        popup.raises = () => popup.sent.filter((r) => r.action === 'raiseLimit');
+        popup.status = () => popup.getElement('statusMessage').textContent;
+        popup.rows = () => popup.getElement('constraintList').children;
+        popup.row = (i) => {
+            const li = popup.rows()[i];
+            const part = (className) => li.children.find((n) => n.className === className);
+            return { li, text: part('constraint-text'), input: part('raise-input'), button: part('raise-btn'), note: part('constraint-note') };
+        };
+        return popup;
+    }
+    const type = async (row, value) => {
+        row.input.value = value;
+        await row.input._fire('input');
+    };
+    const tick = () => flush(10);
+    const pushRevision = (popup, revision) => popup.push({ type: 'state', startupMode: false, revisions: { 1: revision } });
+
+    it('shows a field and a Raise button on each exceeded limit, starting at the value that fits', async () => {
+        const popup = await open({ states: [state(op([windowOver, groupOver]))] });
+
+        const window = popup.row(0);
+        assert.equal(window.text.textContent, 'Window: 1 over (limit 5)');
+        assert.equal(window.input.value, '6');
+        assert.equal(window.input.attributes.min, '6');
+        assert.equal(window.input.attributes.max, '100');
+        assert.equal(window.input.attributes['aria-label'], 'New limit for the window');
+        assert.equal(window.button.disabled, false);
+        assert.equal(popup.row(1).input.value, '3');
+        assert.equal(popup.row(1).input.attributes['aria-label'], 'New limit for Work');
+    });
+
+    it('enables Raise only for a whole number above the current limit and at most 100', async () => {
+        const popup = await open({ states: [state(op([windowOver]))] });
+        const row = popup.row(0);
+
+        for (const value of ['5', '4', '101', '5.5', '-6', '1e3', '']) {
+            await type(row, value);
+            assert.equal(row.button.disabled, true, `disabled for "${value}"`);
+            await row.input._fire('keydown', { key: 'Enter' });
+        }
+        assert.deepEqual(popup.raises(), [], 'nothing invalid is sent, by Enter either');
+        await type(row, '7');
+        assert.equal(row.button.disabled, false);
+    });
+
+    it('a limit already at 100 shows no field, only that it is at the maximum', async () => {
+        const popup = await open({ states: [state(op([{ ...windowOver, count: 120, limit: 100, capacity: 100, excess: 20 }]))] });
+        const row = popup.row(0);
+        assert.equal(row.input.hidden, true);
+        assert.equal(row.button.hidden, true);
+        assert.equal(row.note.hidden, false);
+        assert.equal(row.note.textContent, '(already at the maximum)');
+    });
+
+    it('raising the window: sends the raise, then shows the settings with the new limit once every tab fits', async () => {
+        const popup = await open({
+            states: [state(op([windowOver])), state(null)],
+            raise: async () => {
+                await harness.chrome.storage.local.set({ tabLimit_1: 6 }); // what the background writes
+                return { success: true, limit: 6 };
+            }
+        });
+
+        await popup.row(0).button._fire('click');
+        await tick();
+
+        assert.deepEqual(popup.raises(), [{ action: 'raiseLimit', windowId: 1, scope: 'window', limit: 6 }]);
+        assert.equal(popup.getElement('decisionView').hidden, true);
+        assert.equal(popup.getElement('settingsView').hidden, false);
+        assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        assert.match(popup.getElement('statusMessage').className, /success/);
+        assert.equal(popup.getElement('currentLimit').textContent, 6, 'the settings show the raised limit');
+        assert.equal(popup.closeCalls(), 0, 'the popup stays open');
+    });
+
+    it('raising a group sends its ID, the ungrouped tabs -1, and Enter raises too', async () => {
+        const popup = await open({ states: [state(op([groupOver, ungroupedOver]))] });
+
+        await popup.row(0).input._fire('keydown', { key: 'Enter' });
+        await tick();
+        await popup.row(1).button._fire('click');
+        await tick();
+
+        assert.deepEqual(popup.raises(), [
+            { action: 'raiseLimit', windowId: 1, scope: 'group', groupId: 7, limit: 3 },
+            { action: 'raiseLimit', windowId: 1, scope: 'group', groupId: -1, limit: 4 }
+        ]);
+    });
+
+    it('when another limit is still over, the decision stays and the message says what remains', async () => {
+        const popup = await open({ states: [state(op([windowOver, groupOver])), state(op([windowOver], { revision: 5 }))] });
+
+        await popup.row(1).button._fire('click');
+        await tick();
+
+        assert.equal(popup.getElement('decisionView').hidden, false);
+        assert.equal(popup.status(), 'Limit raised to 3. Still over: Window: 1 over (limit 5).');
+        assert.equal(popup.rows().length, 1);
+    });
+
+    it('a refused raise shows why, keeps the typed value and refreshes', async () => {
+        const popup = await open({
+            states: [state(op([windowOver])), state(op([{ ...windowOver, count: 9, limit: 8, capacity: 8, excess: 1 }], { revision: 5 }))],
+            raise: () => ({ success: false, error: 'The limit is already 8' })
+        });
+        const row = popup.row(0);
+
+        await type(row, '7');
+        await row.button._fire('click');
+        await tick();
+
+        assert.equal(popup.status(), 'The limit is already 8. Still over: Window: 1 over (limit 8).');
+        assert.match(popup.getElement('statusMessage').className, /error/);
+        assert.equal(popup.row(0).input, row.input, 'the same field');
+        assert.equal(row.input.value, '7', 'the typed value is kept');
+        assert.equal(popup.gets(), 2, 'it refreshed');
+    });
+
+    it('saved but not rechecked: it says the limit was raised and that the tabs could not be rechecked (Codex)', async () => {
+        const popup = await open({ states: [state(op([windowOver])), FAILED] });
+
+        await popup.row(0).button._fire('click');
+        await tick();
+
+        assert.equal(popup.status(), 'Limit raised to 6. The tabs could not be rechecked; reopen the popup to see what is still over.');
+        assert.equal(popup.getElement('decisionView').hidden, false, 'the last view stays');
+    });
+
+    it('refused and not rechecked: both parts are shown (Codex)', async () => {
+        const popup = await open({ states: [state(op([windowOver])), FAILED], raise: () => ({ success: false, error: 'The limit is already 8' }) });
+
+        await popup.row(0).button._fire('click');
+        await tick();
+
+        assert.equal(popup.status(), 'The limit is already 8. The tabs could not be rechecked; reopen the popup to see what is still over.');
+    });
+
+    it("the timer that clears the popup's opening message can't erase a raise's result (Codex)", async () => {
+        const popup = await open({ states: [state(op([windowOver])), state(null)] });
+
+        await popup.row(0).button._fire('click');
+        await tick();
+        mock.timers.tick(2500);
+
+        assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+    });
+
+    it('one raise at a time: a second Raise or Enter on any row sends nothing while one is running (Codex)', async () => {
+        const pending = deferred();
+        const popup = await open({ states: [state(op([windowOver, groupOver])), state(op([windowOver], { revision: 5 }))], raise: () => pending.promise });
+
+        popup.row(0).button._fire('click'); // not awaited: the save is held
+        await tick();
+        assert.equal(popup.row(0).button.disabled, true);
+        assert.equal(popup.row(1).button.disabled, true);
+        // Not awaited either: a second raise, if one started, would wait on the held save too
+        popup.row(0).button._fire('click');
+        popup.row(1).input._fire('keydown', { key: 'Enter' });
+        popup.row(1).button._fire('click');
+        await tick();
+        assert.equal(popup.raises().length, 1);
+
+        pending.resolve({ success: true, limit: 6 });
+        await tick();
+        assert.equal(popup.row(0).button.disabled, false, 'released once the raise has its result');
+    });
+
+    describe('pushes and refreshes while a raise runs (Codex)', () => {
+        it('a push during the save leads to exactly one recheck', async () => {
+            const pending = deferred();
+            const popup = await open({ states: [state(op([windowOver])), state(null)], raise: () => pending.promise });
+
+            popup.row(0).button._fire('click'); // not awaited: the save is held
+            await tick();
+            pushRevision(popup, 5);
+            await tick();
+            assert.equal(popup.gets(), 1, 'the push waits for the raise');
+
+            pending.resolve({ success: true, limit: 6 });
+            await tick();
+            assert.equal(popup.gets(), 2, 'one recheck covers it');
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+
+        it('a newer push before the recheck answers: a follow-up applies the newer state, and the outcome stays', async () => {
+            let popup;
+            popup = await open({
+                states: [
+                    state(op([windowOver, groupOver])),
+                    () => {
+                        pushRevision(popup, 6); // sent after the recheck's state was read
+                        return state(op([windowOver], { revision: 5 }));
+                    },
+                    state(op([{ ...windowOver, count: 7, excess: 2 }], { revision: 6 }))
+                ]
+            });
+
+            await popup.row(1).button._fire('click');
+            await tick();
+
+            assert.equal(popup.gets(), 3, 'the recheck and one follow-up');
+            assert.equal(popup.status(), 'Limit raised to 3. Still over: Window: 2 over (limit 5).');
+        });
+
+        it('a failed recheck covers none of the pushes: a follow-up runs', async () => {
+            const popup = await open({ states: [state(op([windowOver])), FAILED, state(null)] });
+
+            await popup.row(0).button._fire('click');
+            await tick();
+
+            assert.equal(popup.gets(), 3);
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+
+        it('a refresh already in flight when the raise starts is ignored when it answers late, even with a failure', async () => {
+            const late = deferred();
+            const popup = await open({ states: [state(op([windowOver])), () => late.promise, state(null)] });
+
+            pushRevision(popup, 5); // starts an ordinary refresh, which hangs
+            await tick();
+            await popup.row(0).button._fire('click');
+            await tick();
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+
+            late.resolve({ success: false, error: 'Something went wrong; please try again' });
+            await tick();
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.', 'the late failure is dropped');
+            assert.equal(popup.getElement('settingsView').hidden, false);
+        });
+
+        it('a refresh already in flight when the raise starts cannot take over the status during the save (Codex)', async () => {
+            const late = deferred();
+            const save = deferred();
+            const popup = await open({ states: [state(op([windowOver])), () => late.promise, state(null)], raise: () => save.promise });
+
+            pushRevision(popup, 5); // starts an ordinary refresh, which hangs
+            await tick();
+            popup.row(0).button._fire('click'); // not awaited: the save is held
+            await tick();
+            late.resolve({ success: false, error: 'Something went wrong; please try again' });
+            await tick();
+            assert.equal(popup.status(), 'Saving…', 'the late failure is dropped');
+
+            save.resolve({ success: true, limit: 6 });
+            await tick();
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+
+        it('a push during the last follow-up: the controls are released and one more quiet refresh applies the newer state (Codex)', async () => {
+            let popup;
+            let revision = 5;
+            const pushing = () => {
+                pushRevision(popup, revision + 100); // always newer than what this answer shows
+                return state(op([{ ...windowOver, count: 6 + revision - 5, excess: 1 + revision - 5 }], { revision: revision++ }));
+            };
+            popup = await open({
+                states: [state(op([windowOver, groupOver])), pushing, pushing, pushing, pushing, state(op([{ ...windowOver, count: 20, excess: 15 }], { revision: 50 }))]
+            });
+
+            await popup.row(1).button._fire('click');
+            await tick();
+
+            assert.equal(popup.gets(), 6, 'the recheck, three follow-ups, then one ordinary refresh');
+            assert.equal(popup.row(0).text.textContent, 'Window: 15 over (limit 5)', 'the newest state is applied');
+            assert.match(popup.status(), /^Limit raised to 3\. Still over: /, 'and the outcome is still shown');
+            assert.equal(popup.row(0).button.disabled, false, 'the controls are released');
+        });
+
+        it('switching to the settings view: a failure loading the limits does not replace the raise result (Codex)', async () => {
+            const popup = await open({
+                states: [state(op([windowOver])), state(null)],
+                raise: () => {
+                    // A read that fails late, after the raise has shown its result
+                    harness.chrome.storage.local.get = async () => {
+                        await flush(3);
+                        throw new Error('read failed');
+                    };
+                    return { success: true, limit: 6 };
+                }
+            });
+
+            await popup.row(0).button._fire('click');
+            await tick();
+
+            assert.equal(popup.getElement('currentLimit').textContent, 'Error');
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+    });
+
+    describe('typed values last for one operation (Codex)', () => {
+        it('a new revision of the same operation keeps the field and what was typed in it', async () => {
+            const popup = await open({
+                states: [state(op([windowOver])), state(op([{ ...windowOver, count: 7, excess: 2 }], { revision: 5 }))]
+            });
+            const before = popup.row(0);
+            await type(before, '9');
+
+            pushRevision(popup, 5);
+            await tick();
+
+            const after = popup.row(0);
+            assert.equal(after.li, before.li, 'the same row');
+            assert.equal(after.input, before.input, 'the same field, so focus stays in it');
+            assert.equal(after.input.value, '9');
+            assert.equal(after.text.textContent, 'Window: 2 over (limit 5)', 'the description is current');
+        });
+
+        it('an untouched field follows the suggested value', async () => {
+            const popup = await open({ states: [state(op([windowOver])), state(op([{ ...windowOver, count: 7, excess: 2 }], { revision: 5 }))] });
+            pushRevision(popup, 5);
+            await tick();
+            assert.equal(popup.row(0).input.value, '7');
+        });
+
+        it('a new operation starts over', async () => {
+            const popup = await open({
+                states: [state(op([windowOver])), state(op([{ ...windowOver, count: 7, excess: 2 }], { opId: 'op-2', revision: 1 }))]
+            });
+            const before = popup.row(0);
+            await type(before, '9');
+
+            pushRevision(popup, 1);
+            await tick();
+
+            assert.notEqual(popup.row(0).input, before.input);
+            assert.equal(popup.row(0).input.value, '7');
+        });
+    });
+
+    it('the hint offers raising a limit, and still says open tabs close only on confirmation', async () => {
+        const popup = await open({ states: [state(op([windowOver]))] });
+        assert.equal(
+            popup.getElement('decisionHint').textContent,
+            'Choose tabs to close, close the new tabs, or raise a limit. Tabs you have open close only when you confirm.'
+        );
     });
 });

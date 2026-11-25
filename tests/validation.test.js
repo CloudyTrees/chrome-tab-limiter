@@ -50,7 +50,11 @@ describe('validateMessageRequest', () => {
             { action: 'closePending', ...decision },
             { action: 'keepThese', ...decision },
             { action: 'startEnforcing' },
-            { action: 'setGroupLimit', windowId: 1, groupId: 7, limit: 4 }
+            { action: 'setGroupLimit', windowId: 1, groupId: 7, limit: 4 },
+            { action: 'raiseLimit', windowId: 1, scope: 'window', limit: 6 },
+            { action: 'setWindowLimit', windowId: 1, limit: 6 },
+            { action: 'setDefaultLimit', limit: 6 },
+            { action: 'replaceSettings', mode: 'replace', settings: { defaultTabLimit: 10 } }
         ];
         assert.deepEqual(requests.map((r) => r.action), [...VALID_ACTIONS]);
         for (const request of requests) {
@@ -65,6 +69,64 @@ describe('validateMessageRequest', () => {
         for (const [groupId, limit] of [[-2, 5], [1.5, 5], ['7', 5], [7, 0], [7, 101], [7, 2.5], [7, '5'], [undefined, 5], [7, undefined]]) {
             assert.equal(ok(groupId, limit), false, `${groupId} / ${limit}`);
         }
+    });
+
+    describe('issue #3: raising a limit and the queued settings writes', () => {
+        const valid = (request) => validateMessageRequest(request).valid;
+
+        it('raiseLimit: the window scope names no group; the group scope names one, or -1 for ungrouped tabs', () => {
+            assert.equal(valid({ action: 'raiseLimit', windowId: 1, scope: 'window', limit: 6 }), true);
+            assert.equal(valid({ action: 'raiseLimit', windowId: 1, scope: 'group', groupId: 7, limit: 6 }), true);
+            assert.equal(valid({ action: 'raiseLimit', windowId: 1, scope: 'group', groupId: -1, limit: 6 }), true);
+            for (const request of [
+                { action: 'raiseLimit', windowId: 1, limit: 6 },
+                { action: 'raiseLimit', windowId: 1, scope: 'tab', limit: 6 },
+                { action: 'raiseLimit', windowId: 1, scope: 'group', limit: 6 },
+                { action: 'raiseLimit', windowId: 1, scope: 'window', groupId: 7, limit: 6 },
+                { action: 'raiseLimit', windowId: 1, scope: 'window', limit: 101 },
+                { action: 'raiseLimit', windowId: 1, scope: 'window', limit: 0 },
+                { action: 'raiseLimit', windowId: 1, scope: 'window', limit: 2.5 },
+                { action: 'raiseLimit', scope: 'window', limit: 6 }
+            ]) {
+                assert.equal(valid(request), false, JSON.stringify(request));
+            }
+        });
+
+        it('setWindowLimit needs a window; setDefaultLimit is global; both take a whole limit from 1 to 100', () => {
+            assert.equal(valid({ action: 'setWindowLimit', windowId: 1, limit: 1 }), true);
+            assert.equal(valid({ action: 'setDefaultLimit', limit: 100 }), true);
+            for (const request of [
+                { action: 'setWindowLimit', limit: 5 },
+                { action: 'setWindowLimit', windowId: 1, limit: 101 },
+                { action: 'setDefaultLimit' },
+                { action: 'setDefaultLimit', limit: '5' }
+            ]) {
+                assert.equal(valid(request), false, JSON.stringify(request));
+            }
+        });
+
+        it('replaceSettings: replace or merge, and only the default limit and the pending cap, each in range', () => {
+            for (const settings of [{}, { defaultTabLimit: 1 }, { maxPendingPerWindow: 10 }, { defaultTabLimit: 100, maxPendingPerWindow: 1 }]) {
+                assert.equal(valid({ action: 'replaceSettings', mode: 'replace', settings }), true, JSON.stringify(settings));
+                assert.equal(valid({ action: 'replaceSettings', mode: 'merge', settings }), true, JSON.stringify(settings));
+            }
+            for (const request of [
+                { action: 'replaceSettings', settings: {} },
+                { action: 'replaceSettings', mode: 'append', settings: {} },
+                { action: 'replaceSettings', mode: 'replace' },
+                { action: 'replaceSettings', mode: 'replace', settings: null },
+                { action: 'replaceSettings', mode: 'replace', settings: [] },
+                { action: 'replaceSettings', mode: 'replace', settings: 'x' },
+                { action: 'replaceSettings', mode: 'replace', settings: { tabLimit_1: 5 } },
+                { action: 'replaceSettings', mode: 'replace', settings: { groupLimitSession: 'x' } },
+                { action: 'replaceSettings', mode: 'replace', settings: { defaultTabLimit: 0 } },
+                { action: 'replaceSettings', mode: 'replace', settings: { defaultTabLimit: 101 } },
+                { action: 'replaceSettings', mode: 'replace', settings: { maxPendingPerWindow: 11 } },
+                { action: 'replaceSettings', mode: 'replace', settings: { maxPendingPerWindow: 2.5 } }
+            ]) {
+                assert.equal(valid(request), false, JSON.stringify(request));
+            }
+        });
     });
 
     it('startEnforcing is global: it needs no window, operation or revision (D4)', () => {

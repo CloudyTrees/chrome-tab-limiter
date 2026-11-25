@@ -24,6 +24,7 @@ import {
 import { isTrustedSender, validateMessageRequest } from './utils/validation.js';
 import {
     computeExcess,
+    groupLimitOf,
     decideCreation,
     resolvesAll,
     shrinkAllowance,
@@ -1516,17 +1517,106 @@ async function cmdSetGroupLimit(request) {
         return fail('Limits are being updated after the browser start; please try again');
     }
     try {
-        if (groupId === -1) {
-            await chrome.storage.local.set({ [`groupLimit_${windowId}_ungrouped`]: limit });
-            return { success: true };
-        }
-        const local = await loadSettings();
-        await chrome.storage.local.set({ [groupOverrideKey(sessionTagOf(local), groupId)]: limit });
-        await removeLegacyKeysOf(local, groupId);
+        await writeGroupLimit(await loadSettings(), windowId, groupId, limit);
         return { success: true };
     } catch (error) {
         safeErrorLog('Error saving group limit', error);
-        return fail('The limit could not be saved; please try again');
+        return fail(SAVE_FAILED);
+    }
+}
+
+const SAVE_FAILED = 'The limit could not be saved; please try again';
+
+// A group's custom limit under the current session tag (replacing any legacy key for
+// it), or the window's limit for ungrouped tabs (groupId -1). `local` is a snapshot
+// read in the same task, after any rotation.
+async function writeGroupLimit(local, windowId, groupId, limit) {
+    if (groupId === -1) {
+        await chrome.storage.local.set({ [`groupLimit_${windowId}_ungrouped`]: limit });
+        return;
+    }
+    await chrome.storage.local.set({ [groupOverrideKey(sessionTagOf(local), groupId)]: limit });
+    await removeLegacyKeysOf(local, groupId);
+}
+
+// Raise an exceeded limit from the decision view (issue #3). It only ever raises: the
+// limit that applies is read when the raise is written, in this one queued task, and
+// a value at or below it is refused. Every other write of a limit is queued too
+// (setWindowLimit, setDefaultLimit, setGroupLimit, replaceSettings), so nothing can
+// change the limit between the check and the write. The storage write starts the
+// usual reconciliation; startup mode and allowances are left alone.
+async function cmdRaiseLimit(request) {
+    const { windowId, scope, groupId, limit } = request;
+    if (scope === 'group' && gate.pending && !(await rotateSessionTag())) {
+        return fail('Limits are being updated after the browser start; please try again');
+    }
+    try {
+        const local = await loadSettings();
+        const config = configFor(local, windowId);
+        const current = scope === 'window' ? config.windowLimit : groupLimitOf(config, groupId);
+        if (limit <= current) {
+            return fail(`The limit is already ${current}`);
+        }
+        if (scope === 'window') {
+            await chrome.storage.local.set({ [`tabLimit_${windowId}`]: limit });
+        } else {
+            await writeGroupLimit(local, windowId, groupId, limit);
+        }
+        return { success: true, limit };
+    } catch (error) {
+        safeErrorLog('Error raising a limit', error);
+        return fail(SAVE_FAILED);
+    }
+}
+
+// The settings view's saves. Queued, so a raise is never interleaved with them; each
+// writes exactly the value given, so the settings view can still lower a limit.
+async function cmdSetWindowLimit(request) {
+    try {
+        await chrome.storage.local.set({ [`tabLimit_${request.windowId}`]: request.limit });
+        return { success: true };
+    } catch (error) {
+        safeErrorLog('Error saving tab limit', error);
+        return fail(SAVE_FAILED);
+    }
+}
+
+async function cmdSetDefaultLimit(request) {
+    try {
+        await chrome.storage.local.set({ defaultTabLimit: request.limit });
+        return { success: true };
+    } catch (error) {
+        safeErrorLog('Error saving default limit', error);
+        return fail(SAVE_FAILED);
+    }
+}
+
+// Import and reset (options page), queued so a raise can't interleave with them
+// (issue #3). `settings` holds only the default limit and the pending cap (validated).
+//   replace: storage.local holds exactly `settings` afterwards. The new values are
+//            written before the old keys are removed, so if the write fails nothing
+//            has been lost. A new session tag is written in the same write, so no
+//            custom group limit from before can apply again (plan R6).
+//   merge:   only the given keys are written.
+// A storage error is returned as it is: the options page shows it.
+async function cmdReplaceSettings(request) {
+    const { mode, settings } = request;
+    try {
+        if (mode === 'merge') {
+            await chrome.storage.local.set(settings);
+            return { success: true };
+        }
+        const existing = await chrome.storage.local.get(null);
+        const data = { ...settings, [SESSION_TAG_KEY]: crypto.randomUUID() };
+        await chrome.storage.local.set(data);
+        const stale = Object.keys(existing).filter((key) => !(key in data));
+        if (stale.length > 0) {
+            await chrome.storage.local.remove(stale);
+        }
+        return { success: true };
+    } catch (error) {
+        safeErrorLog('Error replacing settings', error);
+        return fail(error?.message || 'The settings could not be saved');
     }
 }
 
@@ -1546,6 +1636,10 @@ async function removeLegacyKeysOf(local, groupId) {
 const COMMANDS = {
     getState: cmdGetState,
     setGroupLimit: cmdSetGroupLimit,
+    raiseLimit: cmdRaiseLimit,
+    setWindowLimit: cmdSetWindowLimit,
+    setDefaultLimit: cmdSetDefaultLimit,
+    replaceSettings: cmdReplaceSettings,
     closeSelected: cmdCloseSelected,
     closePending: cmdClosePending,
     keepThese: cmdKeepThese,

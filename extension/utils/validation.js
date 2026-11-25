@@ -7,7 +7,11 @@ export const VALID_ACTIONS = Object.freeze([
     'closePending',
     'keepThese',
     'startEnforcing',
-    'setGroupLimit'
+    'setGroupLimit',
+    'raiseLimit',
+    'setWindowLimit',
+    'setDefaultLimit',
+    'replaceSettings'
 ]);
 
 // Accept messages only from this extension's own pages (popup, options).
@@ -29,8 +33,31 @@ const REQUIRED_FIELDS = Object.freeze({
     closePending: ['windowId', 'opId', 'revision'],
     keepThese: ['windowId', 'opId', 'revision'],
     startEnforcing: [],
-    setGroupLimit: ['windowId', 'groupId', 'limit']
+    setGroupLimit: ['windowId', 'groupId', 'limit'],
+    // Issue #3: every write of a limit goes through the background queue
+    raiseLimit: ['windowId', 'scope', 'limit'],
+    setWindowLimit: ['windowId', 'limit'],
+    setDefaultLimit: ['limit'],
+    replaceSettings: ['mode', 'settings']
 });
+
+const RAISE_SCOPES = Object.freeze(['window', 'group']);
+const REPLACE_MODES = Object.freeze(['replace', 'merge']);
+
+// The only settings an import or a reset can write, each with its valid range
+const REPLACEABLE_SETTINGS = Object.freeze({
+    defaultTabLimit: (value) => Number.isInteger(value) && value >= 1 && value <= 100,
+    maxPendingPerWindow: (value) => Number.isInteger(value) && value >= 1 && value <= 10
+});
+
+// A plain object holding only replaceable settings, each valid. It may be empty: an
+// import file that holds only skipped window or group limits writes nothing new.
+function isValidSettings(settings) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings) || Object.getPrototypeOf(settings) !== Object.prototype) {
+        return false;
+    }
+    return Object.entries(settings).every(([key, value]) => Object.hasOwn(REPLACEABLE_SETTINGS, key) && REPLACEABLE_SETTINGS[key](value));
+}
 
 // Validate the shape of a runtime message before acting on it
 export function validateMessageRequest(request) {
@@ -68,6 +95,25 @@ export function validateMessageRequest(request) {
 
     if (request.limit !== undefined && !(Number.isInteger(request.limit) && request.limit >= 1 && request.limit <= 100)) {
         return { valid: false, error: 'Invalid limit' };
+    }
+
+    if (action === 'raiseLimit') {
+        if (!RAISE_SCOPES.includes(request.scope)) {
+            return { valid: false, error: 'Invalid scope' };
+        }
+        // A group raise names its group (-1 for ungrouped tabs); a window raise names none
+        if ((request.scope === 'group') !== (request.groupId !== undefined)) {
+            return { valid: false, error: 'Invalid group ID for this scope' };
+        }
+    }
+
+    if (action === 'replaceSettings') {
+        if (!REPLACE_MODES.includes(request.mode)) {
+            return { valid: false, error: 'Invalid mode' };
+        }
+        if (!isValidSettings(request.settings)) {
+            return { valid: false, error: 'Invalid settings' };
+        }
     }
 
     if (request.tabIds !== undefined) {

@@ -103,8 +103,7 @@ async function loadInitialData() {
         // Load tab groups
         await loadTabGroups();
 
-        showMessage('Data loaded successfully', 'success');
-        setTimeout(() => clearMessage(), 2000);
+        flashMessage('Data loaded successfully', 'success', 2000);
 
     } catch (error) {
         safeErrorLog('Error loading initial data', error);
@@ -128,8 +127,9 @@ async function updateTabCount() {
     }
 }
 
-// Load current limits from storage
-async function loadLimits() {
+// Load current limits from storage. `quiet` leaves the status message alone (a raise
+// owns it while the view switches to the settings); the limit still shows "Error".
+async function loadLimits({ quiet = false } = {}) {
     try {
         // Get current window limit
         const windowLimitKey = `tabLimit_${currentWindowId}`;
@@ -148,7 +148,9 @@ async function loadLimits() {
     } catch (error) {
         safeErrorLog('Error loading limits', error);
         currentLimitElement.textContent = 'Error';
-        showMessage('Error loading limits', 'error');
+        if (!quiet) {
+            showMessage('Error loading limits', 'error');
+        }
     }
 }
 
@@ -165,15 +167,17 @@ async function handleSaveTabLimit() {
         saveButton.disabled = true;
         showMessage('Saving...', 'info');
 
-        // Save to storage
-        const windowLimitKey = `tabLimit_${currentWindowId}`;
-        await chrome.storage.local.set({ [windowLimitKey]: limit });
+        // The background saves it, on the same queue as every other write of a limit
+        const response = await send({ action: 'setWindowLimit', windowId: currentWindowId, limit });
+        if (!response.success) {
+            showMessage(response.error || 'Error saving tab limit', 'error');
+            return;
+        }
 
         // Update display
         currentLimitElement.textContent = limit;
 
-        showMessage('Tab limit saved successfully', 'success');
-        setTimeout(() => clearMessage(), 2000);
+        flashMessage('Tab limit saved successfully', 'success', 2000);
 
     } catch (error) {
         safeErrorLog('Error saving tab limit', error);
@@ -196,11 +200,14 @@ async function handleSaveDefaultLimit() {
         saveDefaultButton.disabled = true;
         showMessage('Saving default...', 'info');
 
-        // Save to storage
-        await chrome.storage.local.set({ defaultTabLimit: limit });
+        // The background saves it, on the same queue as every other write of a limit
+        const response = await send({ action: 'setDefaultLimit', limit });
+        if (!response.success) {
+            showMessage(response.error || 'Error saving default limit', 'error');
+            return;
+        }
 
-        showMessage('Default limit saved successfully', 'success');
-        setTimeout(() => clearMessage(), 2000);
+        flashMessage('Default limit saved successfully', 'success', 2000);
 
     } catch (error) {
         safeErrorLog('Error saving default limit', error);
@@ -299,14 +306,28 @@ function validateDefaultLimitInput() {
     }
 }
 
+// One timer clears a temporary message. Any new message cancels it, so an earlier
+// timer (such as the one started when the popup opens) never erases a later result.
+let messageTimer = null;
+
 // Show status message
 function showMessage(message, type = 'info') {
+    clearTimeout(messageTimer);
+    messageTimer = null;
     statusMessage.textContent = message;
     statusMessage.className = `status-message ${type}`;
 }
 
+// Show a message that clears itself after `ms`
+function flashMessage(message, type, ms) {
+    showMessage(message, type);
+    messageTimer = setTimeout(() => clearMessage(), ms);
+}
+
 // Clear status message
 function clearMessage() {
+    clearTimeout(messageTimer);
+    messageTimer = null;
     statusMessage.textContent = '';
     statusMessage.className = 'status-message';
 }
@@ -519,8 +540,7 @@ async function handleSaveGroupLimit(groupId) {
             return;
         }
 
-        showMessage('Group limit saved', 'success');
-        setTimeout(() => clearMessage(), 1500);
+        flashMessage('Group limit saved', 'success', 1500);
 
     } catch (error) {
         safeErrorLog('Error saving group limit', error);
@@ -667,18 +687,34 @@ function handleBackgroundPush(message) {
     const current = decisionState.operation ? decisionState.operation.revision : null;
     const pushed = message.revisions?.[currentWindowId] ?? null;
     if (message.startupMode !== decisionState.startupMode || pushed !== current) {
-        refreshDecisionState(); // clears the selection
+        if (raiseInFlight) {
+            refreshWanted = true; // the raise refreshes once it has its result (issue #3)
+        } else {
+            refreshDecisionState(); // clears the selection
+        }
     }
 }
 
-async function refreshDecisionState() {
+// Each refresh takes a number, and only the newest one requested is applied. An older
+// reply that arrives late is dropped, success or failure. `quiet` returns the error
+// instead of showing it, for a caller that owns the status message (a raise).
+let refreshSeq = 0;
+
+async function refreshDecisionState({ quiet = false } = {}) {
+    const seq = ++refreshSeq;
     const response = await send({ action: 'getState', windowId: currentWindowId });
+    if (seq !== refreshSeq) {
+        return { ok: false, superseded: true };
+    }
     if (!response.success) {
-        showMessage(response.error || 'Error loading tab limits', 'error');
-        return false;
+        const error = response.error || 'Error loading tab limits';
+        if (!quiet) {
+            showMessage(error, 'error');
+        }
+        return { ok: false, error };
     }
     applyDecisionState(response);
-    return true;
+    return { ok: true };
 }
 
 function applyDecisionState(state) {
@@ -692,14 +728,27 @@ function applyDecisionState(state) {
     renderStartEnforcing(state);
     const decisionView = byId('decisionView');
     const settingsView = byId('settingsView');
+    const wasDeciding = !decisionView.hidden;
     if (state.operation) {
         renderDecision(state.operation);
         decisionView.hidden = false;
         settingsView.hidden = true;
     } else {
+        dropRaiseRows();
         decisionView.hidden = true;
         settingsView.hidden = false;
+        if (wasDeciding) {
+            refreshSettingsView();
+        }
     }
+}
+
+// The settings view was hidden while the decision was open: show what applies now.
+// While a raise owns the status message, a failure here doesn't replace it.
+function refreshSettingsView() {
+    updateTabCount();
+    loadLimits({ quiet: raiseInFlight });
+    refreshGroupList();
 }
 
 // "Start enforcing now" (D4): shown in both views while startup mode is on
@@ -721,9 +770,7 @@ function renderDecision(operation) {
     byId('decisionTitle').textContent =
         operation.kind === 'startup' ? 'Tabs left over from the last browser start' : 'Tab limit reached';
 
-    byId('constraintList').replaceChildren(
-        ...operation.constraints.map((constraint) => h('li', { text: describeConstraint(constraint) }))
-    );
+    renderConstraints(operation);
 
     const rejected = byId('rejectedNotice');
     rejected.hidden = operation.rejectedCount === 0;
@@ -731,8 +778,8 @@ function renderDecision(operation) {
 
     byId('decisionHint').textContent =
         operation.kind === 'startup'
-            ? 'Nothing is closed automatically. Keep these tabs, or choose which to close.'
-            : 'Choose tabs to close, or close the new tabs. Tabs you have open close only when you confirm.';
+            ? 'Nothing is closed automatically. Keep these tabs, choose which to close, or raise a limit.'
+            : 'Choose tabs to close, close the new tabs, or raise a limit. Tabs you have open close only when you confirm.';
 
     byId('tabChoiceList').replaceChildren(
         ...operation.tabs.map((tab) => {
@@ -822,4 +869,176 @@ async function handleStartEnforcing() {
     }
     showMessage('Limits are now enforced for new tabs', 'success');
     await refreshDecisionState();
+}
+
+// ----------------------------------------------------------------------------
+// Raising an exceeded limit from the decision view (issue #3)
+// ----------------------------------------------------------------------------
+
+// One row per exceeded limit: its description, a field for the new limit and a Raise
+// button. Rows belong to one operation: within it, a new revision updates them in
+// place, so the field keeps its node, focus and typed value; a new operation (or none)
+// drops them.
+const raiseRows = new Map(); // constraint id -> row
+let raiseRowsOpId = null;
+
+// One raise at a time per popup. While it runs, pushes only note that a refresh is
+// wanted, and the raise owns the status message through its save and recheck.
+let raiseInFlight = false;
+let refreshWanted = false;
+const MAX_FOLLOW_UPS = 3;
+
+function scopeName(constraint) {
+    return constraint.scope === 'window' ? 'the window' : constraint.title;
+}
+
+function dropRaiseRows() {
+    raiseRows.clear();
+    raiseRowsOpId = null;
+    byId('constraintList').replaceChildren();
+}
+
+function renderConstraints(operation) {
+    if (raiseRowsOpId !== operation.opId) {
+        dropRaiseRows();
+        raiseRowsOpId = operation.opId;
+    }
+    const list = byId('constraintList');
+    const current = new Set(operation.constraints.map((constraint) => constraint.id));
+    for (const [id, row] of raiseRows) {
+        if (!current.has(id)) {
+            row.li.remove();
+            raiseRows.delete(id);
+        }
+    }
+    for (const constraint of operation.constraints) {
+        let row = raiseRows.get(constraint.id);
+        if (!row) {
+            row = createRaiseRow(constraint.id);
+            raiseRows.set(constraint.id, row);
+            list.appendChild(row.li);
+        }
+        updateRaiseRow(row, constraint);
+    }
+}
+
+function createRaiseRow(constraintId) {
+    const text = h('span', { className: 'constraint-text' });
+    const input = h('input', { type: 'number', className: 'raise-input', max: String(MAX_LIMIT) });
+    const button = h('button', { className: 'raise-btn', text: 'Raise' });
+    const atMaximum = h('span', { className: 'constraint-note', text: '(already at the maximum)', hidden: true });
+    const row = { li: h('li', { className: 'constraint-row' }, text, input, button, atMaximum), text, input, button, atMaximum, edited: false, constraint: null };
+
+    input.addEventListener('input', () => {
+        row.edited = true;
+        updateRaiseButton(row);
+    });
+    input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+            handleRaiseLimit(constraintId);
+        }
+    });
+    button.addEventListener('click', () => handleRaiseLimit(constraintId));
+    return row;
+}
+
+function updateRaiseRow(row, constraint) {
+    row.constraint = constraint;
+    row.text.textContent = describeConstraint(constraint);
+    const canRaise = constraint.limit < MAX_LIMIT;
+    row.input.hidden = !canRaise;
+    row.button.hidden = !canRaise;
+    row.atMaximum.hidden = canRaise;
+    row.input.setAttribute('min', String(Math.min(constraint.limit + 1, MAX_LIMIT)));
+    row.input.setAttribute('aria-label', `New limit for ${scopeName(constraint)}`);
+    if (!row.edited) {
+        // The value that makes these tabs fit, as far as a limit can go
+        row.input.value = String(Math.min(constraint.count, MAX_LIMIT));
+    }
+    updateRaiseButton(row);
+}
+
+// The typed limit if it is a whole number above the current limit and at most 100
+function raiseValue(row) {
+    const value = parseLimitInput(row.input.value, MIN_LIMIT, MAX_LIMIT);
+    return value !== null && row.constraint && value > row.constraint.limit ? value : null;
+}
+
+function updateRaiseButton(row) {
+    row.button.disabled = raiseInFlight || raiseValue(row) === null;
+}
+
+function updateRaiseButtons() {
+    for (const row of raiseRows.values()) {
+        updateRaiseButton(row);
+    }
+}
+
+// What is left after the raise, from the latest state applied
+function remainingAfterRaise() {
+    const constraints = decisionState?.operation?.constraints ?? [];
+    return constraints.length === 0 ? 'all tabs fit.' : `Still over: ${constraints.map(describeConstraint).join('; ')}.`;
+}
+
+async function handleRaiseLimit(constraintId) {
+    if (raiseInFlight) {
+        return; // one raise at a time, including by Enter
+    }
+    const row = raiseRows.get(constraintId);
+    const constraint = decisionState?.operation?.constraints.find((c) => c.id === constraintId);
+    if (!row || !constraint) {
+        return;
+    }
+    row.constraint = constraint;
+    const limit = raiseValue(row);
+    if (limit === null) {
+        showMessage(`Enter a whole number from ${Math.min(constraint.limit + 1, MAX_LIMIT)} to ${MAX_LIMIT}`, 'error');
+        return;
+    }
+
+    raiseInFlight = true;
+    refreshSeq += 1; // a refresh already in flight is superseded: its reply can't take over
+    refreshWanted = false;
+    updateRaiseButtons();
+    row.button.textContent = 'Saving…';
+    showMessage('Saving…', 'info');
+
+    const request =
+        constraint.scope === 'window'
+            ? { action: 'raiseLimit', windowId: currentWindowId, scope: 'window', limit }
+            : { action: 'raiseLimit', windowId: currentWindowId, scope: 'group', groupId: constraint.groupId, limit };
+    const response = await send(request);
+    const outcome = response.success ? `Limit raised to ${limit}` : response.error || 'The limit could not be raised';
+    if (response.success) {
+        row.edited = false; // the field suggests a value for the new state again
+    }
+
+    // Recheck, then follow up on pushes that arrived meanwhile. A failed recheck covers
+    // none of them, so it counts as wanting another.
+    let rechecked = false;
+    let followUps = 0;
+    do {
+        refreshWanted = false;
+        const result = await refreshDecisionState({ quiet: true });
+        if (result.ok) {
+            rechecked = true;
+        } else {
+            refreshWanted = true;
+        }
+        if (rechecked) {
+            showMessage(`${outcome}${decisionState?.operation ? '. ' : '; '}${remainingAfterRaise()}`, response.success ? 'success' : 'error');
+        } else {
+            showMessage(`${outcome}. The tabs could not be rechecked; reopen the popup to see what is still over.`, response.success ? 'info' : 'error');
+        }
+    } while (refreshWanted && followUps++ < MAX_FOLLOW_UPS);
+
+    raiseInFlight = false;
+    row.button.textContent = 'Raise';
+    updateRaiseButtons();
+    if (refreshWanted) {
+        // Out of follow-ups: hand the newest push to the ordinary path, quietly, so the
+        // popup can't stay stale and the raise's message stays
+        refreshWanted = false;
+        refreshDecisionState({ quiet: true });
+    }
 }
