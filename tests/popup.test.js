@@ -681,7 +681,8 @@ describe('raising a limit from the decision view (issue #3)', () => {
         await row.input._fire('input');
     };
     const tick = () => flush(10);
-    const pushRevision = (popup, revision) => popup.push({ type: 'state', startupMode: false, revisions: { 1: revision } });
+    const pushRevision = (popup, revision, opId = 'op-1') =>
+        popup.push({ type: 'state', startupMode: false, revisions: { 1: revision }, opIds: { 1: revision === null ? null : opId } });
 
     it('shows a field and a Raise button on each exceeded limit, starting at the value that fits', async () => {
         const popup = await open({ states: [state(op([windowOver, groupOver]))] });
@@ -930,8 +931,89 @@ describe('raising a limit from the decision view (issue #3)', () => {
 
             assert.equal(popup.gets(), 6, 'the recheck, three follow-ups, then one ordinary refresh');
             assert.equal(popup.row(0).text.textContent, 'Window: 15 over (limit 5)', 'the newest state is applied');
-            assert.match(popup.status(), /^Limit raised to 3\. Still over: /, 'and the outcome is still shown');
+            assert.equal(popup.status(), 'Limit raised to 3. Still over: Window: 15 over (limit 5).', 'the message matches what is shown (Codex)');
             assert.equal(popup.row(0).button.disabled, false, 'the controls are released');
+        });
+
+        // Stage 1 review (Codex, CX-1.1): the last refresh after the follow-ups updates the
+        // raise's message, keeps its settings reads quiet, and leaves a newer message alone
+        describe('the refresh after the last follow-up', () => {
+            const pushingStates = (getPopup) => {
+                let revision = 5;
+                return () => {
+                    pushRevision(getPopup(), revision + 100);
+                    return state(op([{ ...windowOver, count: 6 + revision - 5, excess: 1 + revision - 5 }], { revision: revision++ }));
+                };
+            };
+
+            it('when it clears the operation: the settings view, "all tabs fit", and a failed settings read stays quiet', async () => {
+                let popup;
+                const pushing = pushingStates(() => popup);
+                popup = await open({
+                    states: [
+                        state(op([windowOver, groupOver])),
+                        pushing,
+                        pushing,
+                        pushing,
+                        () => {
+                            // A settings read that fails late, after the message is written
+                            harness.chrome.storage.local.get = async () => {
+                                await flush(3);
+                                throw new Error('read failed');
+                            };
+                            return pushing();
+                        },
+                        state(null)
+                    ]
+                });
+
+                await popup.row(1).button._fire('click');
+                await tick();
+
+                assert.equal(popup.getElement('settingsView').hidden, false);
+                assert.equal(popup.getElement('currentLimit').textContent, 'Error');
+                assert.equal(popup.status(), 'Limit raised to 3; all tabs fit.');
+            });
+
+            it('a message shown after the raise finished is not replaced when that refresh answers', async () => {
+                let popup;
+                const pushing = pushingStates(() => popup);
+                const last = deferred();
+                popup = await open({ states: [state(op([windowOver, groupOver])), pushing, pushing, pushing, pushing, () => last.promise] });
+
+                await popup.row(1).button._fire('click');
+                await tick();
+                popup.getElement('tabLimitInput').value = '12';
+                await popup.getElement('saveButton')._fire('click');
+                assert.equal(popup.status(), 'Tab limit saved successfully');
+
+                last.resolve(state(op([{ ...windowOver, count: 20, excess: 15 }], { revision: 50 })));
+                await tick();
+                assert.equal(popup.row(0).text.textContent, 'Window: 15 over (limit 5)', 'the state is applied');
+                assert.equal(popup.status(), 'Tab limit saved successfully', 'the newer message stays');
+            });
+        });
+
+        it('a new operation that reuses the old revision number is still seen (Codex, CX-1.2)', async () => {
+            const save = deferred();
+            const recheck = deferred();
+            const popup = await open({
+                states: [state(op([windowOver], { revision: 2 })), () => recheck.promise, state(op([windowOver], { opId: 'op-2', revision: 2 }))],
+                raise: () => save.promise
+            });
+
+            popup.row(0).button._fire('click'); // not awaited: the save is held
+            await tick();
+            pushRevision(popup, null); // the raise resolved the operation
+            save.resolve({ success: true, limit: 6 });
+            await tick();
+            pushRevision(popup, 2, 'op-2'); // a later tab opened a new one, at revision 2 again
+            recheck.resolve(state(null)); // the recheck's snapshot is from before it
+            await tick();
+
+            assert.equal(popup.gets(), 3, 'a follow-up ran');
+            assert.equal(popup.getElement('decisionView').hidden, false, 'the new operation is shown');
+            assert.equal(popup.status(), 'Limit raised to 6. Still over: Window: 1 over (limit 5).');
         });
 
         it('switching to the settings view: a failure loading the limits does not replace the raise result (Codex)', async () => {
@@ -973,6 +1055,37 @@ describe('raising a limit from the decision view (issue #3)', () => {
             assert.equal(after.text.textContent, 'Window: 2 over (limit 5)', 'the description is current');
         });
 
+        it('a value typed while the raise is saving survives the recheck (Codex, CX-1.3)', async () => {
+            const save = deferred();
+            const fiveInGroup = { ...groupOver, count: 5, excess: 3 };
+            const popup = await open({
+                states: [state(op([fiveInGroup])), state(op([{ ...fiveInGroup, limit: 3, capacity: 3, excess: 2 }], { revision: 5 }))],
+                raise: () => save.promise
+            });
+            const row = popup.row(0);
+            await type(row, '3');
+
+            row.button._fire('click'); // not awaited: the save is held
+            await tick();
+            await type(row, '9');
+            save.resolve({ success: true, limit: 3 });
+            await tick();
+
+            assert.equal(popup.row(0).input, row.input, 'the same field');
+            assert.equal(row.input.value, '9', 'the newer value is kept');
+        });
+
+        it('after a successful raise with no newer typing, the field suggests a value again', async () => {
+            const fiveInGroup = { ...groupOver, count: 5, excess: 3 };
+            const popup = await open({
+                states: [state(op([fiveInGroup])), state(op([{ ...fiveInGroup, limit: 3, capacity: 3, excess: 2 }], { revision: 5 }))]
+            });
+            await type(popup.row(0), '3');
+            await popup.row(0).button._fire('click');
+            await tick();
+            assert.equal(popup.row(0).input.value, '5');
+        });
+
         it('an untouched field follows the suggested value', async () => {
             const popup = await open({ states: [state(op([windowOver])), state(op([{ ...windowOver, count: 7, excess: 2 }], { revision: 5 }))] });
             pushRevision(popup, 5);
@@ -987,7 +1100,7 @@ describe('raising a limit from the decision view (issue #3)', () => {
             const before = popup.row(0);
             await type(before, '9');
 
-            pushRevision(popup, 1);
+            pushRevision(popup, 1, 'op-2');
             await tick();
 
             assert.notEqual(popup.row(0).input, before.input);

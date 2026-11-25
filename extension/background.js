@@ -447,14 +447,18 @@ function announceGroupLimitsPaused() {
     }
 }
 
+// Each window's operation as { opId, revision }: a revision alone can't tell a new
+// operation from the old one, since every operation starts its revisions again (issue #3)
 function broadcast(state) {
     const revisions = {};
+    const opIds = {};
     for (const [windowId, win] of Object.entries(state.windows)) {
         revisions[windowId] = win.op ? win.op.revision : null;
+        opIds[windowId] = win.op ? win.op.opId : null;
     }
     for (const port of [...ports]) {
         try {
-            port.postMessage({ type: 'state', startupMode: state.startupMode, groupLimitsPaused: groupLimitsPaused(), revisions });
+            port.postMessage({ type: 'state', startupMode: state.startupMode, groupLimitsPaused: groupLimitsPaused(), revisions, opIds });
         } catch {
             ports.delete(port);
         }

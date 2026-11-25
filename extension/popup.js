@@ -309,9 +309,13 @@ function validateDefaultLimitInput() {
 // One timer clears a temporary message. Any new message cancels it, so an earlier
 // timer (such as the one started when the popup opens) never erases a later result.
 let messageTimer = null;
+// Counts every change to the status message, so a late reply can tell whether its
+// message is still the one shown (issue #3)
+let statusVersion = 0;
 
 // Show status message
 function showMessage(message, type = 'info') {
+    statusVersion += 1;
     clearTimeout(messageTimer);
     messageTimer = null;
     statusMessage.textContent = message;
@@ -326,6 +330,7 @@ function flashMessage(message, type, ms) {
 
 // Clear status message
 function clearMessage() {
+    statusVersion += 1;
     clearTimeout(messageTimer);
     messageTimer = null;
     statusMessage.textContent = '';
@@ -684,9 +689,14 @@ function handleBackgroundPush(message) {
     if (!decisionState) {
         return;
     }
-    const current = decisionState.operation ? decisionState.operation.revision : null;
-    const pushed = message.revisions?.[currentWindowId] ?? null;
-    if (message.startupMode !== decisionState.startupMode || pushed !== current) {
+    // The operation shown and the one pushed: the same only if both its ID and its
+    // revision match. A new operation can reuse the old one's revision number.
+    const shown = decisionState.operation;
+    const pushedRevision = message.revisions?.[currentWindowId] ?? null;
+    const pushedOp = message.opIds?.[currentWindowId] ?? null;
+    const changed =
+        message.startupMode !== decisionState.startupMode || pushedRevision !== (shown?.revision ?? null) || pushedOp !== (shown?.opId ?? null);
+    if (changed) {
         if (raiseInFlight) {
             refreshWanted = true; // the raise refreshes once it has its result (issue #3)
         } else {
@@ -713,11 +723,13 @@ async function refreshDecisionState({ quiet = false } = {}) {
         }
         return { ok: false, error };
     }
-    applyDecisionState(response);
+    applyDecisionState(response, { quiet });
     return { ok: true };
 }
 
-function applyDecisionState(state) {
+// `quiet`: the caller owns the status message, so loading the settings view doesn't
+// write to it either
+function applyDecisionState(state, { quiet = false } = {}) {
     const previous = decisionState?.operation;
     decisionState = state;
     noteGroupLimitsPaused(state.groupLimitsPaused);
@@ -738,16 +750,16 @@ function applyDecisionState(state) {
         decisionView.hidden = true;
         settingsView.hidden = false;
         if (wasDeciding) {
-            refreshSettingsView();
+            refreshSettingsView({ quiet });
         }
     }
 }
 
 // The settings view was hidden while the decision was open: show what applies now.
 // While a raise owns the status message, a failure here doesn't replace it.
-function refreshSettingsView() {
+function refreshSettingsView({ quiet = false } = {}) {
     updateTabCount();
-    loadLimits({ quiet: raiseInFlight });
+    loadLimits({ quiet });
     refreshGroupList();
 }
 
@@ -927,10 +939,11 @@ function createRaiseRow(constraintId) {
     const input = h('input', { type: 'number', className: 'raise-input', max: String(MAX_LIMIT) });
     const button = h('button', { className: 'raise-btn', text: 'Raise' });
     const atMaximum = h('span', { className: 'constraint-note', text: '(already at the maximum)', hidden: true });
-    const row = { li: h('li', { className: 'constraint-row' }, text, input, button, atMaximum), text, input, button, atMaximum, edited: false, constraint: null };
+    const row = { li: h('li', { className: 'constraint-row' }, text, input, button, atMaximum), text, input, button, atMaximum, edited: false, edits: 0, constraint: null };
 
     input.addEventListener('input', () => {
         row.edited = true;
+        row.edits += 1;
         updateRaiseButton(row);
     });
     input.addEventListener('keydown', (event) => {
@@ -974,10 +987,16 @@ function updateRaiseButtons() {
     }
 }
 
-// What is left after the raise, from the latest state applied
-function remainingAfterRaise() {
+// The raise's message: its outcome, then what is left from the latest state applied,
+// or that no recheck succeeded
+function showRaiseResult(outcome, saved, rechecked) {
+    if (!rechecked) {
+        showMessage(`${outcome}. The tabs could not be rechecked; reopen the popup to see what is still over.`, saved ? 'info' : 'error');
+        return;
+    }
     const constraints = decisionState?.operation?.constraints ?? [];
-    return constraints.length === 0 ? 'all tabs fit.' : `Still over: ${constraints.map(describeConstraint).join('; ')}.`;
+    const remaining = constraints.length === 0 ? '; all tabs fit.' : `. Still over: ${constraints.map(describeConstraint).join('; ')}.`;
+    showMessage(`${outcome}${remaining}`, saved ? 'success' : 'error');
 }
 
 async function handleRaiseLimit(constraintId) {
@@ -1007,10 +1026,13 @@ async function handleRaiseLimit(constraintId) {
         constraint.scope === 'window'
             ? { action: 'raiseLimit', windowId: currentWindowId, scope: 'window', limit }
             : { action: 'raiseLimit', windowId: currentWindowId, scope: 'group', groupId: constraint.groupId, limit };
+    const editsAtSubmit = row.edits;
     const response = await send(request);
     const outcome = response.success ? `Limit raised to ${limit}` : response.error || 'The limit could not be raised';
-    if (response.success) {
-        row.edited = false; // the field suggests a value for the new state again
+    if (response.success && row.edits === editsAtSubmit) {
+        // The field suggests a value for the new state again, unless something new was
+        // typed while the raise was saving
+        row.edited = false;
     }
 
     // Recheck, then follow up on pushes that arrived meanwhile. A failed recheck covers
@@ -1025,20 +1047,22 @@ async function handleRaiseLimit(constraintId) {
         } else {
             refreshWanted = true;
         }
-        if (rechecked) {
-            showMessage(`${outcome}${decisionState?.operation ? '. ' : '; '}${remainingAfterRaise()}`, response.success ? 'success' : 'error');
-        } else {
-            showMessage(`${outcome}. The tabs could not be rechecked; reopen the popup to see what is still over.`, response.success ? 'info' : 'error');
-        }
+        showRaiseResult(outcome, response.success, rechecked);
     } while (refreshWanted && followUps++ < MAX_FOLLOW_UPS);
 
     raiseInFlight = false;
     row.button.textContent = 'Raise';
     updateRaiseButtons();
     if (refreshWanted) {
-        // Out of follow-ups: hand the newest push to the ordinary path, quietly, so the
-        // popup can't stay stale and the raise's message stays
+        // Out of follow-ups: the controls are released, and one more quiet refresh
+        // applies the newest state. If the raise's message is still the one shown, it is
+        // brought up to date with that state; anything shown since then is left alone.
         refreshWanted = false;
-        refreshDecisionState({ quiet: true });
+        const ownMessage = statusVersion;
+        refreshDecisionState({ quiet: true }).then((result) => {
+            if (result.ok && statusVersion === ownMessage) {
+                showRaiseResult(outcome, response.success, true);
+            }
+        });
     }
 }

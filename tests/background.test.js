@@ -3298,6 +3298,26 @@ describe('issue #3: raising a limit from the decision view', () => {
     });
 });
 
+describe('issue #3: pushes name the operation, not only its revision (Codex, CX-1.2)', () => {
+    it('a new operation after one was resolved has a new ID, even at the same revision', async () => {
+        await setup({ limit: 10, local: { tabLimit_1: 3 } });
+        const { messages } = harness.connectPort();
+        await open();
+        const first = await getOp();
+        assert.equal(messages.at(-1).opIds[1], first.opId);
+        assert.equal(messages.at(-1).revisions[1], first.revision);
+
+        await cmd({ action: 'raiseLimit', windowId: 1, scope: 'window', limit: 4 });
+        await flush();
+        assert.equal(messages.at(-1).opIds[1], null);
+
+        await open();
+        const second = await getOp();
+        assert.notEqual(second.opId, first.opId);
+        assert.equal(messages.at(-1).opIds[1], second.opId);
+    });
+});
+
 describe('issue #3: a raise resolves only the limit it raises', () => {
     it('with a default of 3, five ungrouped tabs are over the window and the ungrouped limit: raising the window leaves the other', async () => {
         await setup(); // default 3: the window and its ungrouped tabs
