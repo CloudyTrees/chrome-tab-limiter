@@ -696,7 +696,10 @@ function handleBackgroundPush(message) {
     const pushedOp = message.opIds?.[currentWindowId] ?? null;
     const changed =
         message.startupMode !== decisionState.startupMode || pushedRevision !== (shown?.revision ?? null) || pushedOp !== (shown?.opId ?? null);
-    if (changed) {
+    // While a refresh is pending, its reply may describe the state from before this push,
+    // even when the push matches what is shown now (a decision that opened and closed
+    // again). So the push always gets a refresh of its own (issue #3).
+    if (changed || refreshesPending > 0) {
         if (raiseInFlight) {
             refreshWanted = true; // the raise refreshes once it has its result (issue #3)
         } else {
@@ -709,21 +712,34 @@ function handleBackgroundPush(message) {
 // reply that arrives late is dropped, success or failure. `quiet` returns the error
 // instead of showing it, for a caller that owns the status message (a raise).
 let refreshSeq = 0;
+let refreshesPending = 0;
 
 async function refreshDecisionState({ quiet = false } = {}) {
     const seq = ++refreshSeq;
-    const response = await send({ action: 'getState', windowId: currentWindowId });
+    refreshesPending += 1;
+    let response;
+    try {
+        response = await send({ action: 'getState', windowId: currentWindowId });
+    } finally {
+        refreshesPending -= 1;
+    }
     if (seq !== refreshSeq) {
         return { ok: false, superseded: true };
     }
+    // A finished raise whose message is still the one shown: whichever refresh is
+    // applied next brings that message up to date, and keeps its own reads quiet
+    const raiseOwnsStatus = !raiseInFlight && raiseResult !== null && raiseResult.version === statusVersion;
     if (!response.success) {
         const error = response.error || 'Error loading tab limits';
-        if (!quiet) {
+        if (!quiet && !raiseOwnsStatus) {
             showMessage(error, 'error');
         }
         return { ok: false, error };
     }
-    applyDecisionState(response, { quiet });
+    applyDecisionState(response, { quiet: quiet || raiseOwnsStatus });
+    if (raiseOwnsStatus) {
+        showRaiseResult(raiseResult, true);
+    }
     return { ok: true };
 }
 
@@ -987,16 +1003,22 @@ function updateRaiseButtons() {
     }
 }
 
+// The latest raise's result: { outcome, saved, version }. `version` is the status
+// version of its message, so a later refresh can tell whether it is still shown.
+let raiseResult = null;
+
 // The raise's message: its outcome, then what is left from the latest state applied,
 // or that no recheck succeeded
-function showRaiseResult(outcome, saved, rechecked) {
+function showRaiseResult(result, rechecked) {
+    const { outcome, saved } = result;
     if (!rechecked) {
         showMessage(`${outcome}. The tabs could not be rechecked; reopen the popup to see what is still over.`, saved ? 'info' : 'error');
-        return;
+    } else {
+        const constraints = decisionState?.operation?.constraints ?? [];
+        const remaining = constraints.length === 0 ? '; all tabs fit.' : `. Still over: ${constraints.map(describeConstraint).join('; ')}.`;
+        showMessage(`${outcome}${remaining}`, saved ? 'success' : 'error');
     }
-    const constraints = decisionState?.operation?.constraints ?? [];
-    const remaining = constraints.length === 0 ? '; all tabs fit.' : `. Still over: ${constraints.map(describeConstraint).join('; ')}.`;
-    showMessage(`${outcome}${remaining}`, saved ? 'success' : 'error');
+    result.version = statusVersion;
 }
 
 async function handleRaiseLimit(constraintId) {
@@ -1016,6 +1038,7 @@ async function handleRaiseLimit(constraintId) {
     }
 
     raiseInFlight = true;
+    raiseResult = null;
     refreshSeq += 1; // a refresh already in flight is superseded: its reply can't take over
     refreshWanted = false;
     updateRaiseButtons();
@@ -1028,7 +1051,12 @@ async function handleRaiseLimit(constraintId) {
             : { action: 'raiseLimit', windowId: currentWindowId, scope: 'group', groupId: constraint.groupId, limit };
     const editsAtSubmit = row.edits;
     const response = await send(request);
-    const outcome = response.success ? `Limit raised to ${limit}` : response.error || 'The limit could not be raised';
+    const result = {
+        outcome: response.success ? `Limit raised to ${limit}` : response.error || 'The limit could not be raised',
+        saved: Boolean(response.success),
+        version: -1
+    };
+    raiseResult = result;
     if (response.success && row.edits === editsAtSubmit) {
         // The field suggests a value for the new state again, unless something new was
         // typed while the raise was saving
@@ -1041,13 +1069,13 @@ async function handleRaiseLimit(constraintId) {
     let followUps = 0;
     do {
         refreshWanted = false;
-        const result = await refreshDecisionState({ quiet: true });
-        if (result.ok) {
+        const refresh = await refreshDecisionState({ quiet: true });
+        if (refresh.ok) {
             rechecked = true;
         } else {
             refreshWanted = true;
         }
-        showRaiseResult(outcome, response.success, rechecked);
+        showRaiseResult(result, rechecked);
     } while (refreshWanted && followUps++ < MAX_FOLLOW_UPS);
 
     raiseInFlight = false;
@@ -1055,14 +1083,10 @@ async function handleRaiseLimit(constraintId) {
     updateRaiseButtons();
     if (refreshWanted) {
         // Out of follow-ups: the controls are released, and one more quiet refresh
-        // applies the newest state. If the raise's message is still the one shown, it is
-        // brought up to date with that state; anything shown since then is left alone.
+        // applies the newest state. That refresh, or any that supersedes it, brings the
+        // raise's message up to date while it is still the one shown (see
+        // refreshDecisionState); a message shown since then is left alone.
         refreshWanted = false;
-        const ownMessage = statusVersion;
-        refreshDecisionState({ quiet: true }).then((result) => {
-            if (result.ok && statusVersion === ownMessage) {
-                showRaiseResult(outcome, response.success, true);
-            }
-        });
+        refreshDecisionState({ quiet: true });
     }
 }

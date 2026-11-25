@@ -975,6 +975,42 @@ describe('raising a limit from the decision view (issue #3)', () => {
                 assert.equal(popup.status(), 'Limit raised to 3; all tabs fit.');
             });
 
+            it('a push that supersedes it, and clears the operation, still brings the message up to date (Codex, CX-2.1)', async () => {
+                let popup;
+                const pushing = pushingStates(() => popup);
+                const last = deferred();
+                popup = await open({
+                    states: [
+                        state(op([windowOver, groupOver])),
+                        pushing,
+                        pushing,
+                        pushing,
+                        pushing,
+                        () => last.promise, // the quiet refresh after the follow-ups, held
+                        () => {
+                            // The ordinary refresh the next push starts; a settings read that
+                            // fails late must not replace the raise's message either
+                            harness.chrome.storage.local.get = async () => {
+                                await flush(3);
+                                throw new Error('read failed');
+                            };
+                            return state(null);
+                        }
+                    ]
+                });
+
+                await popup.row(1).button._fire('click');
+                await tick();
+                pushRevision(popup, null); // the operation was resolved meanwhile
+                await tick();
+                last.resolve(state(op([{ ...windowOver, count: 20, excess: 15 }], { revision: 50 })));
+                await tick();
+
+                assert.equal(popup.gets(), 7);
+                assert.equal(popup.getElement('settingsView').hidden, false, 'the newer reply is the one applied');
+                assert.equal(popup.status(), 'Limit raised to 3; all tabs fit.');
+            });
+
             it('a message shown after the raise finished is not replaced when that refresh answers', async () => {
                 let popup;
                 const pushing = pushingStates(() => popup);
@@ -992,6 +1028,59 @@ describe('raising a limit from the decision view (issue #3)', () => {
                 assert.equal(popup.row(0).text.textContent, 'Window: 15 over (limit 5)', 'the state is applied');
                 assert.equal(popup.status(), 'Tab limit saved successfully', 'the newer message stays');
             });
+        });
+
+        it('a decision that opens and closes again while a follow-up is pending is not brought back (Codex, CX-2.2)', async () => {
+            let popup;
+            const followUp = deferred();
+            popup = await open({
+                states: [
+                    state(op([windowOver])),
+                    () => {
+                        pushRevision(popup, 1, 'op-2'); // a tab opened a new decision after this snapshot
+                        return state(null);
+                    },
+                    () => followUp.promise, // the follow-up, held
+                    state(null)
+                ]
+            });
+
+            popup.row(0).button._fire('click'); // not awaited: the follow-up is held
+            await tick();
+            assert.equal(popup.getElement('settingsView').hidden, false, 'the recheck showed the settings');
+            pushRevision(popup, null); // the new decision closed again: it matches what is shown
+            followUp.resolve(state(op([windowOver], { opId: 'op-2', revision: 1 })));
+            await tick();
+
+            assert.equal(popup.gets(), 4, 'the push got a refresh of its own');
+            assert.equal(popup.getElement('settingsView').hidden, false, 'the closed decision is not shown again');
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+
+        it('with no refresh pending, a push for a new operation at the same revision is still seen (Codex, CX-1.2)', async () => {
+            const popup = await open({ states: [state(op([windowOver], { revision: 2 })), state(op([{ ...windowOver, count: 8, excess: 3 }], { opId: 'op-2', revision: 2 }))] });
+
+            pushRevision(popup, 2, 'op-2'); // no push in between said the old one was gone
+            await tick();
+
+            assert.equal(popup.gets(), 2);
+            assert.equal(popup.row(0).text.textContent, 'Window: 3 over (limit 5)');
+        });
+
+        it('outside a raise too: a push that matches what is shown still gets a refresh while an older one is pending (Codex, CX-2.2)', async () => {
+            const older = deferred();
+            const popup = await open({ states: [state(null), () => older.promise, state(null)] });
+            assert.equal(popup.getElement('settingsView').hidden, false);
+
+            pushRevision(popup, 1, 'op-2'); // a decision opened: a refresh starts and is held
+            await tick();
+            pushRevision(popup, null); // and closed again, matching what is shown
+            await tick();
+            older.resolve(state(op([windowOver], { opId: 'op-2', revision: 1 })));
+            await tick();
+
+            assert.equal(popup.gets(), 3);
+            assert.equal(popup.getElement('settingsView').hidden, false, 'the older reply is dropped');
         });
 
         it('a new operation that reuses the old revision number is still seen (Codex, CX-1.2)', async () => {
