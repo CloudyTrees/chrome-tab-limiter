@@ -698,17 +698,20 @@ function handleBackgroundPush(message) {
         message.startupMode !== decisionState.startupMode || pushedRevision !== (shown?.revision ?? null) || pushedOp !== (shown?.opId ?? null);
     // The background pushes every window's state, so a change elsewhere repeats this
     // window's last announcement. A refresh requested since that announcement arrived
-    // (one still pending, or a raise's recheck to come) already covers a repeat.
+    // already covers a repeat: the newest refresh, while it is still pending (an older
+    // one can never be applied), or a raise's recheck to come.
+    const latestPending = latestRefreshPending();
     const announced = `${message.startupMode}|${pushedOp}|${pushedRevision}`;
     const repeat = announced === lastAnnounced;
     lastAnnounced = announced;
-    if (repeat && (refreshesPending > 0 || raiseInFlight)) {
+    if (repeat && (latestPending || raiseInFlight)) {
         return;
     }
-    // While a refresh is pending, its reply may describe the state from before this new
-    // announcement, even when the announcement matches what is shown now (a decision that
-    // opened and closed again). So it gets a refresh of its own (issue #3).
-    if (changed || refreshesPending > 0) {
+    // A push gets a refresh of its own when it differs from what is shown; when the newest
+    // refresh is pending, since its reply may describe the state from before this
+    // announcement (a decision that opened and closed again); and when the last refresh
+    // failed, since what is shown has not been confirmed (issue #3).
+    if (changed || latestPending || !viewVerified) {
         if (raiseInFlight) {
             refreshWanted = true; // the raise refreshes once it has its result (issue #3)
         } else {
@@ -721,22 +724,25 @@ function handleBackgroundPush(message) {
 // reply that arrives late is dropped, success or failure. `quiet` returns the error
 // instead of showing it, for a caller that owns the status message (a raise).
 let refreshSeq = 0;
-let refreshesPending = 0;
+// The newest refresh still waiting for its reply, or null. A raise's start supersedes it.
+let pendingRefreshSeq = null;
+const latestRefreshPending = () => pendingRefreshSeq !== null && pendingRefreshSeq === refreshSeq;
+// False while the newest refresh to answer has failed: what is shown is then unconfirmed
+let viewVerified = true;
 // This window's state as last announced by a push: "startupMode|opId|revision"
 let lastAnnounced = null;
 
 async function refreshDecisionState({ quiet = false } = {}) {
     const seq = ++refreshSeq;
-    refreshesPending += 1;
-    let response;
-    try {
-        response = await send({ action: 'getState', windowId: currentWindowId });
-    } finally {
-        refreshesPending -= 1;
+    pendingRefreshSeq = seq;
+    const response = await send({ action: 'getState', windowId: currentWindowId });
+    if (pendingRefreshSeq === seq) {
+        pendingRefreshSeq = null;
     }
     if (seq !== refreshSeq) {
         return { ok: false, superseded: true };
     }
+    viewVerified = Boolean(response.success);
     // A finished raise whose message is still the one shown: whichever refresh answers
     // next brings that message up to date, and keeps its own reads quiet. If it fails,
     // the message keeps the save's outcome and says the tabs could not be rechecked.

@@ -1116,6 +1116,40 @@ describe('raising a limit from the decision view (issue #3)', () => {
             assert.equal(popup.getElement('settingsView').hidden, false, 'the older reply is dropped');
         });
 
+        it('a repeat is not skipped for an older request that can no longer be applied (Codex, CX-4.1)', async () => {
+            const obsolete = deferred();
+            const popup = await open({ states: [state(null), () => obsolete.promise, FAILED, state(op([windowOver], { opId: 'op-3', revision: 1 }))] });
+
+            pushRevision(popup, 1, 'op-2'); // its refresh is held
+            await tick();
+            pushRevision(popup, 1, 'op-3'); // a newer refresh, which fails
+            await tick();
+            pushRevision(popup, 1, 'op-3'); // repeated: the held request can't cover it
+            await tick();
+            obsolete.resolve(state(op([windowOver], { opId: 'op-2', revision: 1 })));
+            await tick();
+
+            assert.equal(popup.gets(), 4);
+            assert.equal(popup.getElement('decisionView').hidden, false, 'the current decision is shown');
+            assert.equal(popup.row(0).text.textContent, 'Window: 1 over (limit 5)');
+        });
+
+        it('after a failed refresh, a push that matches the unconfirmed view still rechecks it (Codex, CX-4.2)', async () => {
+            const popup = await open({ states: [state(op([windowOver])), state(null), FAILED, state(null)] });
+
+            await popup.row(0).button._fire('click');
+            await tick();
+            pushRevision(popup, 1, 'op-2'); // a new decision, whose refresh fails
+            await tick();
+            assert.match(popup.status(), /could not be rechecked/);
+
+            pushRevision(popup, null); // it resolved: this matches the settings already shown
+            await tick();
+
+            assert.equal(popup.gets(), 4, 'a recheck ran');
+            assert.equal(popup.status(), 'Limit raised to 6; all tabs fit.');
+        });
+
         it('a later refresh that fails keeps the outcome and says the tabs could not be rechecked; the next success restores it (Codex, CX-3.2)', async () => {
             const popup = await open({ states: [state(op([windowOver])), state(null), FAILED, state(op([windowOver], { opId: 'op-2', revision: 1 }))] });
 
