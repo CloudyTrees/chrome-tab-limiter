@@ -696,9 +696,18 @@ function handleBackgroundPush(message) {
     const pushedOp = message.opIds?.[currentWindowId] ?? null;
     const changed =
         message.startupMode !== decisionState.startupMode || pushedRevision !== (shown?.revision ?? null) || pushedOp !== (shown?.opId ?? null);
-    // While a refresh is pending, its reply may describe the state from before this push,
-    // even when the push matches what is shown now (a decision that opened and closed
-    // again). So the push always gets a refresh of its own (issue #3).
+    // The background pushes every window's state, so a change elsewhere repeats this
+    // window's last announcement. A refresh requested since that announcement arrived
+    // (one still pending, or a raise's recheck to come) already covers a repeat.
+    const announced = `${message.startupMode}|${pushedOp}|${pushedRevision}`;
+    const repeat = announced === lastAnnounced;
+    lastAnnounced = announced;
+    if (repeat && (refreshesPending > 0 || raiseInFlight)) {
+        return;
+    }
+    // While a refresh is pending, its reply may describe the state from before this new
+    // announcement, even when the announcement matches what is shown now (a decision that
+    // opened and closed again). So it gets a refresh of its own (issue #3).
     if (changed || refreshesPending > 0) {
         if (raiseInFlight) {
             refreshWanted = true; // the raise refreshes once it has its result (issue #3)
@@ -713,6 +722,8 @@ function handleBackgroundPush(message) {
 // instead of showing it, for a caller that owns the status message (a raise).
 let refreshSeq = 0;
 let refreshesPending = 0;
+// This window's state as last announced by a push: "startupMode|opId|revision"
+let lastAnnounced = null;
 
 async function refreshDecisionState({ quiet = false } = {}) {
     const seq = ++refreshSeq;
@@ -726,12 +737,15 @@ async function refreshDecisionState({ quiet = false } = {}) {
     if (seq !== refreshSeq) {
         return { ok: false, superseded: true };
     }
-    // A finished raise whose message is still the one shown: whichever refresh is
-    // applied next brings that message up to date, and keeps its own reads quiet
+    // A finished raise whose message is still the one shown: whichever refresh answers
+    // next brings that message up to date, and keeps its own reads quiet. If it fails,
+    // the message keeps the save's outcome and says the tabs could not be rechecked.
     const raiseOwnsStatus = !raiseInFlight && raiseResult !== null && raiseResult.version === statusVersion;
     if (!response.success) {
         const error = response.error || 'Error loading tab limits';
-        if (!quiet && !raiseOwnsStatus) {
+        if (raiseOwnsStatus) {
+            showRaiseResult(raiseResult, false);
+        } else if (!quiet) {
             showMessage(error, 'error');
         }
         return { ok: false, error };
