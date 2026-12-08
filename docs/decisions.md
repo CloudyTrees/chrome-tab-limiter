@@ -57,3 +57,18 @@ Group limits do not survive a browser restart; Chrome gives restored groups new 
 A new tab is judged on the window it was opened into. Tabs that arrive by a move after it was opened are the move's to answer for: they are flagged as moved if they put the window over, and a decision that only they opened does not make the earlier tab pending. A tab opened after the move finds the window over and waits as pending, as before. Recommended by Codex and approved with the Stage 5 sign-off.
 ## clarification: the popup and a group being dragged
 A move does not open the popup in a window that holds nothing but the moving tabs: Chrome's temporary drag window, or a window a group was just torn off into. Opening it there ends the drag (seen in real Chrome, Stage 6). The badge still counts the excess, and the popup opens as before once the group lands in a window that has other tabs. Chosen by the owner, Stage 6.
+
+# Raising a limit from the decision view (issue #3)
+Each exceeded limit in the popup's decision view can be raised in place, keeping every open tab. Decisions approved for feat/raise-limit-from-decision-view:
+## D1: when every tab fits after a raise
+The popup stays open and switches to the settings view, showing the new limit and that all tabs fit. If another limit is still exceeded, the decision stays open and the popup says what remains over. Chosen by the owner.
+## D2: startup mode
+A raise is a settings change, not a decision, so it does not end startup mode, as a limit saved from the settings view doesn't. Chosen by the owner.
+## D3: raise only
+The field starts at the value that makes those tabs fit, at most 100, and accepts only a whole number above the current limit and at most 100. Lowering a limit stays in the settings view. Chosen by the owner.
+## D4: every write of a limit runs on the background queue
+A raise is checked against the limit in effect when it is written, in the same background task, and refused at or below it. So that nothing can come between the check and the write, every other write of a limit runs on the same queue: the popup's window, default and group saves, and the storage replacement of import and reset. Import and reset keep their behavior, including their validation, merge condition and error messages. Recommended by Codex and approved by the owner, who brought import and reset into the issue.
+## D5: a raise owns its result
+One raise runs at a time per popup. Its message reports the save and, after a recheck, what is still over; if no recheck succeeds, it says the limit was saved but the tabs could not be rechecked. Refreshes and pushes that arrive during a raise can't replace that message. Recommended by Codex.
+## D6: values typed into a raise field
+A typed value is kept while the same decision is updated, and dropped when a new decision begins. Recommended by Codex.

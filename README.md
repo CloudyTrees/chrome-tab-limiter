@@ -54,7 +54,12 @@ you set one again. Reloading or updating the extension keeps them.
 1. Tick the tabs to close and click *Close selected tabs*. The button turns on only when closing
    them would bring every limit back in range, and it never lets you close the last tab in a window.
 2. Or click *Close the new tabs* to close only the pending ones.
-3. Or click *Decide later*. Nothing changes and nothing times out.
+3. Or raise the limit. Each limit that is exceeded has a field next to it, filled in with the
+   limit that would make those tabs fit, up to the maximum of 100. Click *Raise* to keep every
+   tab, the new ones included. The popup then checks every limit again. It shows your settings if
+   everything fits, or says what is still over: another limit, such as a group's own, or the same
+   one if it holds more than 100 tabs. A limit already at 100 can't be raised.
+4. Or click *Decide later*. Nothing changes and nothing times out.
 
 A tab you drag into a window or group that is full counts toward the excess and asks you the same
 question, but it is never closed automatically. The same holds for a whole group you move into a
@@ -70,7 +75,8 @@ decision, tabs over a limit are kept and the badge shows the excess. In the popu
 - **Choose tabs to close**, as above.
 - **Start enforcing now** to end startup mode in every window without closing or keeping anything.
 
-Your first decision of any kind also ends startup mode.
+Your first decision, keeping tabs or closing them, also ends startup mode. Raising a limit
+doesn't: it changes your settings, as saving a limit in the popup does.
 
 ### Export and import
 

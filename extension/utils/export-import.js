@@ -132,20 +132,25 @@ async function exportSettings() {
     }
 }
 
-// Make storage.local hold exactly `data`. The new values are written before the
-// old keys are removed, so if the write fails nothing has been lost.
-//
-// It also starts a new session tag (groupLimitSession), in the same write as the new
-// settings. A group's custom limit applies only under the current tag, so no limit
-// from before the reset or import can apply again, including one the background was
-// saving at that moment under the old tag (plan R6).
-async function replaceStoredSettings(data) {
-    const existing = await chrome.storage.local.get(null);
-    data = { ...data, groupLimitSession: crypto.randomUUID() };
-    await chrome.storage.local.set(data);
-    const stale = Object.keys(existing).filter((key) => !(key in data));
-    if (stale.length > 0) {
-        await chrome.storage.local.remove(stale);
+// Write settings through the background (issue #3). Import and reset run there, on the
+// queue every write of a limit goes through, so a raise from the popup can never
+// interleave with them. In `replace` mode the background makes storage.local hold
+// exactly `settings`, writing the new values (and a new session tag, so no custom
+// group limit from before can apply again, plan R6) before removing the old keys, so
+// a failed write never loses anything. In `merge` mode it writes only the given keys.
+// Throws the background's error, so the caller can show it.
+async function writeSettingsThroughBackground(mode, settings) {
+    let response;
+    try {
+        response = await chrome.runtime.sendMessage({ action: 'replaceSettings', mode, settings });
+    } catch (error) {
+        throw new Error('Could not reach the extension');
+    }
+    if (!response || typeof response !== 'object') {
+        throw new Error('Could not reach the extension');
+    }
+    if (!response.success) {
+        throw new Error(response.error || 'The settings could not be saved');
     }
 }
 
@@ -176,7 +181,7 @@ async function importSettings(importData, options = {}) {
         }
 
         // When merging (or not replacing), existing keys are kept because
-        // chrome.storage.local.set() only writes the keys it is given;
+        // the background writes only the keys it is given;
         // imported values overwrite matching existing keys.
 
         // Privacy Notice: Window and group-specific limits are not imported
@@ -195,13 +200,9 @@ async function importSettings(importData, options = {}) {
             skippedGroupLimits = Object.keys(importData.settings.groupLimits).length;
         }
         
-        // Save the imported data first. When replacing, remove what is left
-        // afterwards, so a failed write never leaves the user with no settings.
-        if (replaceExisting && !mergeLimits) {
-            await replaceStoredSettings(storageData);
-        } else {
-            await chrome.storage.local.set(storageData);
-        }
+        // When replacing, the background saves the imported data first and removes
+        // what is left afterwards, so a failed write never leaves the user with no settings.
+        await writeSettingsThroughBackground(replaceExisting && !mergeLimits ? 'replace' : 'merge', storageData);
         
         debugLog('Import completed successfully');
         
@@ -380,8 +381,8 @@ async function resetAllSettings() {
     try {
         debugLog('Resetting all settings...');
         
-        // Write the defaults first, then remove everything else
-        await replaceStoredSettings({ defaultTabLimit: 10 });
+        // The background writes the defaults first, then removes everything else
+        await writeSettingsThroughBackground('replace', { defaultTabLimit: 10 });
         
         debugLog('All settings reset successfully');
         
